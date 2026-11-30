@@ -1,0 +1,10 @@
+[project]
+name = "mag_check_counter"
+version = "1.0"
+description = "Shows the exact number of rounds left when you check a magazine."
+authors = [{ name = "IRRSDK" }]
+requires-python = ">=3.13"
+
+[tool.sdkmod]
+name = "Mag Check Counter"
+supported_games = ["IRR"]

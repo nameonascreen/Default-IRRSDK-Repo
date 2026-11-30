@@ -1,0 +1,13 @@
+[project]
+name = "inventory_localization_fix"
+version = "1.1"
+description = "Fixes the inconsistent capitalization of the gear slot titles."
+authors = [{ name = "IRRSDK" }]
+requires-python = ">=3.13"
+
+[tool.sdkmod]
+name = "Inventory Localization Fix"
+supported_games = ["IRR"]
+
+[tool.irrsdk]
+replaces = ["gear_title_case"]
