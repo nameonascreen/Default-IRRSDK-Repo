@@ -529,8 +529,7 @@ def inject_ui(widget: UObject) -> None:
                 "bAllowHover",
             ),
         )
-        # The container never leaves its slot, so there's nothing to drag it to
-        slot_widget.bAllowDragAndDrop = False
+
         slot_widget.Headline = SLOT_HEADLINE
         slot_widget.OverrideEquipToBox = holder
         gear_slot = insert_child(gear_column, gear_column.GetChildIndex(backpack_slot) + 1, slot_widget)
@@ -538,6 +537,8 @@ def inject_ui(widget: UObject) -> None:
         logging.info(f"{LOG} Added the secure container to the inventory screen")
 
     match_slot_look(backpack_slot, slot_widget)
+    # The container never leaves its slot, so there's nothing to drag it to
+    slot_widget.bAllowDragAndDrop = False
     slot_widget.InitContainerElement(inv, None, uid, 0)
 
 
