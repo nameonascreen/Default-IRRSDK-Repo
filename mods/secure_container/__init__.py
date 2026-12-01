@@ -870,31 +870,48 @@ def icon_texture(tier: int, world_context: UObject) -> UObject | None:
 
 
 def apply_icon(widget: UObject) -> bool:
-    """Shows our icon on an item widget, if it's showing a secure container. Returns if it is."""
+    """
+    Shows our icon on an item widget, if it's showing a secure container. Returns if it is.
+
+    The item image is a material showing the game's render of the item, and the game keeps writing
+    to that material - so swap the render for our icon inside the material, rather than replacing
+    the material (which crashes the game the next time it delivers a render).
+    """
     try:
         tier = tier_of_def(widget.ContainerItem.ItemDefinition)
     except Exception:  # noqa: BLE001
         return False
     if tier is None or tier < 0:
         return False
-    tex = icon_texture(tier, widget)
-    if tex is None:
-        return True
     image = widget.ItemImage
     if image is None:
         return True
+    mid = image.Brush.ResourceObject
+    if mid is None or mid.Class.Name != "MaterialInstanceDynamic":
+        return True
+    tex = icon_texture(tier, widget)
+    if tex is None:
+        return True
+    ours = [weak_get(w) for w in icon_textures]
     try:
-        if not same(image.Brush.ResourceObject, tex):
-            image.SetBrushFromTexture(tex, False)
-        if not same(widget.IconTexture, tex):
-            widget.IconTexture = tex
+        for param in mid.TextureParameterValues:
+            current = param.ParameterValue
+            if current is None or same(current, tex):
+                continue
+            is_render = "RenderTarget" in current.Class.Name
+            is_old_icon = any(same(current, t) for t in ours if t is not None)
+            if is_render or is_old_icon:
+                mid.SetTextureParameterValue(param.ParameterInfo.Name, tex)
     except Exception:  # noqa: BLE001
         traceback.print_exc()
     return True
 
 
 def track_icon_widget(widget: UObject) -> None:
-    if not apply_icon(widget):
+    try:
+        if tier_of_def(widget.ContainerItem.ItemDefinition) is None:
+            return
+    except Exception:  # noqa: BLE001
         return
     for weak in icon_widgets:
         if same(weak(), widget):
@@ -918,7 +935,9 @@ def make_icon_hook(path: str) -> Any:
         try:
             track_icon_widget(obj)
         except Exception:  # noqa: BLE001
-            pass
+            return
+        weak = WeakPointer(obj)
+        run_on_game_thread(lambda: (w := weak()) is not None and apply_icon(w))
 
     icon_hook.__name__ = "icon_" + path.rsplit(":", 1)[-1]
     return icon_hook
@@ -926,10 +945,7 @@ def make_icon_hook(path: str) -> Any:
 
 icon_hooks = [
     make_icon_hook(f"{INVENTORY_ITEM_WIDGET}:InitItem"),
-    make_icon_hook(f"{INVENTORY_ITEM_WIDGET}:PreConstruct"),
     make_icon_hook(f"{ITEM_WIDGET}:ReceiveSnap"),
-    make_icon_hook(f"{ITEM_WIDGET}:UpdateSnap"),
-    make_icon_hook(f"{ITEM_WIDGET}:OnItemChanged"),
 ]
 
 # endregion
@@ -1177,27 +1193,42 @@ def spawn_station() -> None:
     actor = gs.BeginDeferredActorSpawnFromClass(
         bench, unrealsdk.find_class("StaticMeshActor"), transform, 1, None, 1
     )
+    if isinstance(actor, tuple):
+        actor = actor[0]
     if actor is None:
         logging.error(f"{LOG} Couldn't spawn the upgrade station")
         return
-    comp = actor.StaticMeshComponent
-    comp.SetMobility(2)  # Movable - a static component won't take a new mesh
-    comp.SetStaticMesh(mesh)
-    gs.FinishSpawningActor(actor, transform, 1)
-
-    identity = make_transform(0, 0, 0)
-    target = actor.AddComponentByClass(target_cls, False, identity, True)
-    option = make_option(target) if target is not None else None
-    if option is None:
-        actor.K2_DestroyActor()
-        return
-    target.InteractionOptions = [option]
-    target.DisabledOptions = []
-    actor.FinishAddComponent(target, False, identity)
+    # Always finish spawning - a half spawned actor crashes the game when the level unloads
     try:
+        comp = actor.StaticMeshComponent
+        comp.SetMobility(2)  # Movable - a static component won't take a new mesh
+        comp.SetStaticMesh(mesh)
+    finally:
+        finished = gs.FinishSpawningActor(actor, transform, 1)
+        if isinstance(finished, tuple):
+            finished = finished[0]
+        if finished is not None:
+            actor = finished
+    station["actor"] = WeakPointer(actor)
+
+    try:
+        identity = make_transform(0, 0, 0)
+        target = actor.AddComponentByClass(target_cls, False, identity, True)
+        if isinstance(target, tuple):
+            target = target[0]
+        option = make_option(target) if target is not None else None
+        if option is None:
+            raise RuntimeError("couldn't set up the interaction")
+        target.InteractionOptions = [option]
+        target.DisabledOptions = []
+        actor.FinishAddComponent(target, False, identity)
         target.ToggleInteractionTarget(True)
     except Exception:  # noqa: BLE001
+        logging.error(f"{LOG} Couldn't set up the upgrade station")
         traceback.print_exc()
+        remove_station()
+        station["next_try"] = time.monotonic() + 60.0
+        return
 
     station["actor"] = WeakPointer(actor)
     station["target"] = WeakPointer(target)
