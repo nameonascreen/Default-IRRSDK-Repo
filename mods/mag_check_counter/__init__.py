@@ -125,7 +125,7 @@ def on_show_mag_capacity(
         label.SetVisibility(unrealsdk.find_enum(SLATE_VISIBILITY).HitTestInvisible)
 
     # The game fades the rest of the widget out after the check ends, rather than hiding it at once.
-    # Keep our label in step with the caliber text until it's gone.
+    # Keep our label in step with the caliber text (or the fill bar, for empty mags) until it's gone.
     start_following(obj)
 
 
@@ -170,17 +170,28 @@ def start_following(widget: UObject) -> None:
         if target is None or label is None or not mod.is_enabled:
             following.discard(addr)
             return
+        # Follow the caliber text - except when the mag is empty, where the game hides it, so
+        # follow the fill bar instead
         caliber = target.Caliber
         try:
-            opacity = effective_opacity(caliber) if caliber is not None else 0.0
+            reference = None
+            opacity = 0.0
+            for candidate in (caliber, target.ProgressBar_39):
+                if candidate is None:
+                    continue
+                opacity = effective_opacity(candidate)
+                if opacity > 0.01:  # noqa: PLR2004
+                    reference = candidate
+                    break
         except Exception:  # noqa: BLE001
             stop(label)
             return
 
-        if opacity > 0.01:  # noqa: PLR2004
+        if reference is not None:
             seen_visible[0] = True
-            label.SetRenderOpacity(caliber.GetRenderOpacity())
-            label.SetColorAndOpacity(caliber.ColorAndOpacity)
+            label.SetRenderOpacity(reference.GetRenderOpacity())
+            if caliber is not None and reference._get_address() == caliber._get_address():
+                label.SetColorAndOpacity(caliber.ColorAndOpacity)
         elif seen_visible[0]:
             stop(label)
             return
