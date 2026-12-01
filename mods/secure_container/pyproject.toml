@@ -1,0 +1,10 @@
+[project]
+name = "secure_container"
+version = "1.0.1"
+description = "A Tarkov-style secure container: a gear slot below the backpack whose contents are kept when you die."
+authors = [{ name = "IRRSDK" }]
+requires-python = ">=3.13"
+
+[tool.sdkmod]
+name = "Secure Container"
+supported_games = ["IRR"]
