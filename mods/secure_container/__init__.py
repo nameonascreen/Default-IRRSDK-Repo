@@ -134,10 +134,10 @@ def same(a: UObject | None, b: UObject | None) -> bool:
 # item too, rather than an abbreviation.
 TIERS = (
     ("Field Case", 2, 2, 0),
-    ("Recon Case", 3, 2, 2500),
-    ("Titanium Case", 3, 3, 7500),
-    ("Monarch Case", 4, 3, 20000),
-    ("Sovereign Case", 4, 4, 50000),
+    ("Recon Case", 3, 2, 10000),
+    ("Titanium Case", 3, 3, 25000),
+    ("Monarch Case", 4, 3, 50000),
+    ("Sovereign Case", 4, 4, 75000),
 )
 DESCRIPTION = (
     "A hardened container strapped to your body. Whatever you keep in it stays with you, even if "
