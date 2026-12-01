@@ -1,6 +1,6 @@
 [project]
 name = "inventory_localization_fix"
-version = "1.1.1"
+version = "1.1.2"
 description = "Fixes the inconsistent capitalization of the gear slot titles."
 authors = [{ name = "IRRSDK" }]
 requires-python = ">=3.13"
