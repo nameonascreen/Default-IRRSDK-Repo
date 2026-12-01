@@ -128,13 +128,14 @@ def same(a: UObject | None, b: UObject | None) -> bool:
 # endregion
 # region Definitions
 
-# (name, abbreviation, grid columns, grid rows, cost to upgrade *to* this tier)
+# (name, grid columns, grid rows, cost to upgrade *to* this tier). The name is shown in full on the
+# item too, rather than an abbreviation.
 TIERS = (
-    ("Field Case", "Field", 2, 2, 0),
-    ("Recon Case", "Recon", 3, 2, 2500),
-    ("Titanium Case", "Titan", 3, 3, 7500),
-    ("Monarch Case", "Monarch", 4, 3, 20000),
-    ("Sovereign Case", "Sovrgn", 4, 4, 50000),
+    ("Field Case", 2, 2, 0),
+    ("Recon Case", 3, 2, 2500),
+    ("Titanium Case", 3, 3, 7500),
+    ("Monarch Case", 4, 3, 20000),
+    ("Sovereign Case", 4, 4, 50000),
 )
 DESCRIPTION = (
     "A hardened container strapped to your body. Whatever you keep in it stays with you, even if "
@@ -235,8 +236,8 @@ def make_def(name: str, display: str, abbreviation: str, cols: int, rows: int) -
 def tier_def(tier: int) -> UObject | None:
     d = weak_get(state["tier_defs"][tier])
     if d is None:
-        name, abbreviation, cols, rows, _ = TIERS[tier]
-        d = make_def(tier_def_name(tier), name, abbreviation, cols, rows)
+        name, cols, rows, _ = TIERS[tier]
+        d = make_def(tier_def_name(tier), name, name, cols, rows)
         state["tier_defs"][tier] = WeakPointer(d) if d is not None else None
     return d
 
@@ -883,6 +884,7 @@ def apply_icon(widget: UObject) -> bool:
         return False
     if tier is None or tier < 0:
         return False
+    match_background(widget)
     image = widget.ItemImage
     if image is None:
         return True
@@ -901,6 +903,50 @@ def apply_icon(widget: UObject) -> bool:
     except Exception:  # noqa: BLE001
         traceback.print_exc()
     return True
+
+
+BACKGROUND_PARTS = ("ItemBackground",)
+background_ref: list[WeakPointer | None] = [None]
+
+
+def find_background_ref() -> UObject | None:
+    """Another item in a gear slot, to copy the dark slot background from."""
+    ref = weak_get(background_ref[0])
+    if ref is not None:
+        return ref
+    for widget in unrealsdk.find_all("W_InventoryItem_C", exact=False):
+        try:
+            if widget.Name.startswith("Default__") or "W_EquipToContainer_C" not in widget._path_name():
+                continue
+            d = widget.ContainerItem.ItemDefinition
+            if d is None or tier_of_def(d) is not None or widget.ItemBackground is None:
+                continue
+        except Exception:  # noqa: BLE001
+            continue
+        background_ref[0] = WeakPointer(widget)
+        return widget
+    return None
+
+
+def match_background(widget: UObject) -> None:
+    """The game picks a background by item type, and the case's (copied from the Key & Intel Case)
+    is a light one - make it look like the other gear slots instead."""
+    ref = find_background_ref()
+    if ref is None:
+        return
+    for name in BACKGROUND_PARTS:
+        a = getattr(ref, name, None)
+        b = getattr(widget, name, None)
+        if a is None or b is None:
+            continue
+        try:
+            if not same(a.Background.ResourceObject, b.Background.ResourceObject):
+                b.SetBrush(a.Background)
+            ca, cb = a.BrushColor, b.BrushColor
+            if (ca.R, ca.G, ca.B, ca.A) != (cb.R, cb.G, cb.B, cb.A):
+                b.SetBrushColor(ca)
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
 
 
 def track_icon_widget(widget: UObject) -> None:
@@ -1002,6 +1048,7 @@ def make_icon_hook(path: str) -> Any:
 
 icon_hooks = [
     make_icon_hook(f"{INVENTORY_ITEM_WIDGET}:InitItem"),
+    make_icon_hook(f"{INVENTORY_ITEM_WIDGET}:UpdateBackground"),
     make_icon_hook(f"{ITEM_WIDGET}:ReceiveSnap"),
 ]
 
@@ -1124,7 +1171,7 @@ def station_text(note: str | None = None) -> tuple[str, str]:
     if tier + 1 >= len(TIERS):
         text = f"Your <Red>{TIERS[tier][0]}</> is fully upgraded"
     else:
-        name, _, cols, rows, cost = TIERS[tier + 1]
+        name, cols, rows, cost = TIERS[tier + 1]
         price = "free" if free_upgrades.value else money(cost)
         text = f"Hold <Red>F</> to upgrade to the <Red>{name}</> ({cols}x{rows}) - {price}"
     if note:
@@ -1325,7 +1372,7 @@ def upgrade() -> None:
     if tier + 1 >= len(TIERS):
         update_station_text()
         return
-    name, _, _, _, cost = TIERS[tier + 1]
+    name, _, _, cost = TIERS[tier + 1]
     new_def = tier_def(tier + 1)
     if new_def is None:
         return
