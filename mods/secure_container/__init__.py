@@ -525,7 +525,6 @@ def inject_ui(widget: UObject) -> None:
                 "EquipToBackgroundBrush",
                 "KeyInfo",
                 "bAllowTooltip",
-                "bAllowContextMenu",
                 "bAllowHover",
             ),
         )
@@ -537,8 +536,9 @@ def inject_ui(widget: UObject) -> None:
         logging.info(f"{LOG} Added the secure container to the inventory screen")
 
     match_slot_look(backpack_slot, slot_widget)
-    # The container never leaves its slot, so there's nothing to drag it to
+    # The container never leaves its slot, so there's nothing to drag it to, and no right-click menu
     slot_widget.bAllowDragAndDrop = False
+    slot_widget.bAllowContextMenu = False
     slot_widget.InitContainerElement(inv, None, uid, 0)
 
 
@@ -618,11 +618,12 @@ def make_guard(func_name: str, arg_names: tuple[str, ...]) -> Any:
 
 guards = [make_guard(name, args) for name, args in PROTECTED_ARGS.items()]
 
-# Item context menu entries (discard, sell, drop...). Only these are allowed on the container.
-ALLOWED_CONTEXTS = {"U_OpenItem_C", "U_InspectItem_C", "U_FindItem_C", "U_LinkedSearch_C"}
+# Item context menu entries (discard, sell, drop...) - none are allowed on the container. Its slot
+# has no right-click menu anyway; this covers anywhere else that might list them.
+ALLOWED_CONTEXTS: set[str] = set()
 CONTEXTS_DIR = "/Game/Blueprints/InventorySystem/Objects/ItemContexts"
 CONTEXT_CLASSES = (
-    "U_AddToFavorites", "U_Consume", "U_Deliver", "U_Discard", "U_Drop", "U_Equip", "U_Expand",
+    "U_OpenItem", "U_InspectItem", "U_FindItem", "U_LinkedSearch", "U_AddToFavorites", "U_Consume", "U_Deliver", "U_Discard", "U_Drop", "U_Equip", "U_Expand",
     "U_Modify", "U_PurchaseItem", "U_RemoveFromFavorites", "U_Repair", "U_Replace", "U_RollUp",
     "U_Sell", "U_SplitItem", "U_UnEquip", "U_UnloadAmmo", "U_UnloadMagazine", "U_UseGadget",
     "U_UseInventoryItem",
