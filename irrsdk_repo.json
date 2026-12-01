@@ -39,12 +39,12 @@
     {
       "id": "secure_container",
       "name": "Secure Container",
-      "version": "1.1.7",
+      "version": "1.1.8",
       "author": "IRRSDK",
       "description": "A Tarkov-style secure container whose contents are kept when you die. Five tiers, upgraded with cash at a toolbox on the hideout workbench.",
       "download": "dist/secure_container.sdkmod",
-      "sha256": "99813eda3803c666a24a77a9b5aa5278edac64d44390af11f7008fcaf7fb26e0",
-      "size": 487143
+      "sha256": "007fbf7b8fa0a69148df4dbbbfa7c99c67320bd571c8453451e1f0c644038547",
+      "size": 486882
     }
   ]
 }
