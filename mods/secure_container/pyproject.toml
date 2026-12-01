@@ -1,7 +1,7 @@
 [project]
 name = "secure_container"
-version = "1.0.6"
-description = "A Tarkov-style secure container: a gear slot below the backpack whose contents are kept when you die."
+version = "1.1.0"
+description = "A Tarkov-style secure container whose contents are kept when you die. Five tiers, upgraded with cash at a toolbox on the hideout workbench."
 authors = [{ name = "IRRSDK" }]
 requires-python = ">=3.13"
 

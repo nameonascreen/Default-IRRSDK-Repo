@@ -5,6 +5,9 @@ Adds a "Secure Container" gear slot below the backpack, holding a secure contain
 own grid. Whatever you put in it is kept when you die, and the container itself can't be dropped,
 discarded, moved or looted.
 
+It comes in five tiers - Field (2x2), Recon (3x2), Titanium (3x3), Monarch (4x3) and Sovereign (4x4)
+- starting at the Field Case. Upgrade it, for cash, at the toolbox on the hideout workbench.
+
 How it works, using the game's own inventory system:
 - The player's gear slots are entries in DA_PlayerContainerSettings. We add one more entry, an
   equip-to slot that only accepts the secure container item.
@@ -12,17 +15,25 @@ How it works, using the game's own inventory system:
 - The player inventory's PersistentContainerIndexes is the game's list of slots that survive death
   (it's how the device, melee and binoculars slots work). The new slot is added to it.
 - The inventory screen is hand-built, so the slot widget and the grid section are added to it.
+- Each tier is its own item definition. Upgrading swaps the definition in place and rebuilds the
+  grid's slots around what's already in it.
+- Tier icons are PNGs shipped with the mod, imported as textures at runtime.
+- The upgrade station is a spawned toolbox with a hold interaction, copied from a hideout terminal.
 """
 
 from __future__ import annotations
 
+import math
+import tempfile
 import time
 import traceback
+from importlib import resources
+from pathlib import Path
 from typing import Any
 
 import unrealsdk
 from keybinds.keybinds import run_on_game_thread
-from mods_base import build_mod, hook
+from mods_base import BoolOption, build_mod, hook
 from unrealsdk import logging
 from unrealsdk.hooks import Block, Type
 from unrealsdk.unreal import BoundFunction, UObject, WeakPointer, WrappedStruct
@@ -55,7 +66,6 @@ ITEM_TAG_CANDIDATES = (
 # The slot's own tag is only used to look the slot up, so it doesn't need to be registered
 SLOT_TAG = "IRRSDK.Equipment Slots.Secure Container"
 
-GRID_SIZE = (3, 3)  # Gamma
 SLOT_HEADLINE = "Secure Container"
 SECTION_NAME = "IRRSDK_SecureBox"
 
@@ -118,21 +128,56 @@ def same(a: UObject | None, b: UObject | None) -> bool:
 # endregion
 # region Definitions
 
-state: dict[str, Any] = {"item_def": None}
+# (name, abbreviation, grid columns, grid rows, cost to upgrade *to* this tier)
+TIERS = (
+    ("Field Case", "Field", 2, 2, 0),
+    ("Recon Case", "Recon", 3, 2, 2500),
+    ("Titanium Case", "Titan", 3, 3, 7500),
+    ("Monarch Case", "Monarch", 4, 3, 20000),
+    ("Sovereign Case", "Sovrgn", 4, 4, 50000),
+)
+DESCRIPTION = (
+    "A hardened container strapped to your body. Whatever you keep in it stays with you, even if "
+    "you don't make it out."
+)
+# The single 3x3 container from before tiers existed. Still created so old saves load, then swapped
+# for a tier.
+LEGACY_DEF_NAME = ITEM_DEF_NAME
+
+state: dict[str, Any] = {"tier_defs": [None] * len(TIERS), "legacy_def": None}
 
 
-def item_def() -> UObject | None:
-    weak = state["item_def"]
+def tier_def_name(tier: int) -> str:
+    return f"{ITEM_DEF_NAME}_T{tier + 1}"
+
+
+def weak_get(weak: WeakPointer | None) -> UObject | None:
     return weak() if weak is not None else None
+
+
+def tier_of_def(d: UObject | None) -> int | None:
+    """The tier index of one of our definitions, -1 for the legacy one, None if it isn't ours."""
+    if d is None:
+        return None
+    try:
+        name = d.Name
+    except Exception:  # noqa: BLE001
+        return None
+    if name == LEGACY_DEF_NAME:
+        return -1
+    if name.startswith(ITEM_DEF_NAME + "_T"):
+        try:
+            tier = int(name[len(ITEM_DEF_NAME) + 2 :]) - 1
+        except ValueError:
+            return None
+        return tier if 0 <= tier < len(TIERS) else None
+    return None
 
 
 def is_secure_item(item: WrappedStruct) -> bool:
     """Checks if an item is the secure container (by definition, or by its UID)."""
     try:
-        d = item_def()
-        if d is not None and same(item.ItemDefinition, d):
-            return True
-        if item.ItemDefinition is not None and item.ItemDefinition.Name == ITEM_DEF_NAME:
+        if tier_of_def(item.ItemDefinition) is not None:
             return True
         uid = state.get("item_uid")
         return uid is not None and guid_key(item.ItemUID) == uid
@@ -140,18 +185,22 @@ def is_secure_item(item: WrappedStruct) -> bool:
         return False
 
 
-def ensure_item_def() -> UObject | None:
-    """Creates the secure container item definition (once per game session)."""
-    existing = item_def()
-    if existing is None:
-        try:
-            existing = unrealsdk.find_object("IRRItemDefinition", f"/Engine/Transient.{ITEM_DEF_NAME}")
-            state["item_def"] = WeakPointer(existing)
-        except ValueError:
-            pass
+def make_def(name: str, display: str, abbreviation: str, cols: int, rows: int) -> UObject | None:
+    """Creates (or refreshes) one secure container item definition."""
+    try:
+        existing = unrealsdk.find_object("IRRItemDefinition", f"/Engine/Transient.{name}")
+    except ValueError:
+        existing = None
     if existing is not None:
-        # May be left over from an older version of this mod - keep its tag current
+        # May be left over from an older version of this mod - keep it current
         existing.ItemIdentifier.TagName = item_tag()
+        existing.ItemAppearance.Name = display
+        existing.ItemAppearance.Abbreviation = abbreviation
+        try:
+            existing.ItemContainers[0].ContainerSize.X = cols
+            existing.ItemContainers[0].ContainerSize.Y = rows
+        except Exception:  # noqa: BLE001
+            pass
         return existing
 
     key_case = load(KEY_CASE, KEY_CASE_PKG, "IRRItemDefinition")
@@ -161,14 +210,11 @@ def ensure_item_def() -> UObject | None:
 
     # Public | Standalone | MarkAsRootSet - level loads collect garbage without regard for
     # Standalone outside the editor, so it has to be rooted to survive
-    d = unrealsdk.construct_object(key_case.Class, transient_package(), ITEM_DEF_NAME, 0x83, key_case)
+    d = unrealsdk.construct_object(key_case.Class, transient_package(), name, 0x83, key_case)
     d.ItemIdentifier.TagName = item_tag()
-    d.ItemAppearance.Name = "Secure Container"
-    d.ItemAppearance.Abbreviation = "Secure"
-    d.ItemAppearance.Description = (
-        "A hardened container strapped to your body. Whatever you keep in it stays with you, even if "
-        "you don't make it out."
-    )
+    d.ItemAppearance.Name = display
+    d.ItemAppearance.Abbreviation = abbreviation
+    d.ItemAppearance.Description = DESCRIPTION
 
     grid = unrealsdk.construct_object(
         key_case.ItemContainers[0].Class,
@@ -177,15 +223,44 @@ def ensure_item_def() -> UObject | None:
         0,
         key_case.ItemContainers[0],
     )
-    grid.ContainerSize.X = GRID_SIZE[0]
-    grid.ContainerSize.Y = GRID_SIZE[1]
+    grid.ContainerSize.X = cols
+    grid.ContainerSize.Y = rows
     # The item case accepts any item that isn't a container or a weapon
     grid.SupportedItems = list(item_case.ItemContainers[0].SupportedItems)
     d.ItemContainers = [grid]
-
-    state["item_def"] = WeakPointer(d)
-    logging.info(f"{LOG} Created the secure container item")
+    logging.info(f"{LOG} Created the {display}")
     return d
+
+
+def tier_def(tier: int) -> UObject | None:
+    d = weak_get(state["tier_defs"][tier])
+    if d is None:
+        name, abbreviation, cols, rows, _ = TIERS[tier]
+        d = make_def(tier_def_name(tier), name, abbreviation, cols, rows)
+        state["tier_defs"][tier] = WeakPointer(d) if d is not None else None
+    return d
+
+
+def legacy_def() -> UObject | None:
+    d = weak_get(state["legacy_def"])
+    if d is None:
+        d = make_def(LEGACY_DEF_NAME, "Secure Container", "Secure", 3, 3)
+        state["legacy_def"] = WeakPointer(d) if d is not None else None
+    return d
+
+
+def ensure_item_defs() -> bool:
+    """Creates every item definition. They all have to exist before a save referencing them loads."""
+    ok = legacy_def() is not None
+    for tier in range(len(TIERS)):
+        ok = tier_def(tier) is not None and ok
+    return ok
+
+
+def ensure_item_def() -> UObject | None:
+    """The starting (T1) definition."""
+    ensure_item_defs()
+    return tier_def(0)
 
 
 def player_containers() -> UObject | None:
@@ -324,16 +399,20 @@ def ensure_main_container(inv: UObject, idx: int) -> WrappedStruct | None:
 
 def ensure_item(inv: UObject, mc: WrappedStruct) -> None:
     """Puts the secure container item in its slot, if it isn't there."""
-    d = ensure_item_def()
-    if d is None:
+    if not ensure_item_defs():
         return
     for it in mc.ContainerItems:
-        if same(it.ItemDefinition, d):
-            state["item_uid"] = guid_key(it.ItemUID)
-            return
+        tier = tier_of_def(it.ItemDefinition)
+        if tier is None:
+            continue
+        state["item_uid"] = guid_key(it.ItemUID)
+        if tier < 0:
+            migrate_legacy(inv, it)
+        return
     if len(mc.ContainerItems) > 0:
         # Something else is in the slot (e.g. a save from a different version) - leave it alone
         return
+    d = tier_def(0)
     mc_index, _ = find_main_container(inv, mc.MainContainerUID)
     default_item = unrealsdk.make_struct(
         "DefaultItem",
@@ -344,9 +423,145 @@ def ensure_item(inv: UObject, mc: WrappedStruct) -> None:
     inv.AddDefaultItem(default_item, mc_index, 0, 0, False, new_guid())
     _, mc = find_main_container(inv, mc.MainContainerUID)
     if mc is not None and any(same(it.ItemDefinition, d) for it in mc.ContainerItems):
-        logging.info(f"{LOG} Equipped the secure container")
+        logging.info(f"{LOG} Equipped the {TIERS[0][0]}")
     else:
         logging.error(f"{LOG} Couldn't equip the secure container")
+
+
+def secure_item(inv: UObject) -> tuple[WrappedStruct | None, int | None]:
+    """The secure container item in its slot, and its tier."""
+    idx = slot_index()
+    if idx < 0 or len(inv.MainContainerUIDs) <= idx:
+        return None, None
+    _, mc = find_main_container(inv, inv.MainContainerUIDs[idx])
+    if mc is None:
+        return None, None
+    for it in mc.ContainerItems:
+        tier = tier_of_def(it.ItemDefinition)
+        if tier is not None:
+            return it, tier
+    return None, None
+
+
+# region Regridding
+
+ZERO_GUID = (0, 0, 0, 0)
+
+
+def grid_layout(inv: UObject) -> tuple[bool, bool]:
+    """
+    Works out how the game lays out grid slots, from a grid in the inventory that isn't square.
+
+    Returns (columns follow ContainerSize.X, slots are stored row by row).
+    """
+    cached = state.get("grid_layout")
+    if cached is not None:
+        return cached
+    layout = (True, True)
+    try:
+        for mc in inv.MainContainers:
+            for el in mc.ContainerElements:
+                settings = el.ContainerSettings
+                size = getattr(settings, "ContainerSize", None) if settings is not None else None
+                if size is None or size.X == size.Y or len(el.ContainerSlots) != size.X * size.Y:
+                    continue
+                slots = [(s.Index, s.Row, s.Column) for s in el.ContainerSlots]
+                cols_are_x = max(c for _, _, c in slots) + 1 == size.X
+                cols = size.X if cols_are_x else size.Y
+                rows = size.Y if cols_are_x else size.X
+                row_major = all(i == r * cols + c for i, r, c in slots)
+                col_major = all(i == c * rows + r for i, r, c in slots)
+                layout = (cols_are_x, row_major or not col_major)
+                state["grid_layout"] = layout
+                logging.misc(f"{LOG} Grid layout: columns={'X' if cols_are_x else 'Y'}, row major={layout[1]}")
+                return layout
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
+    return layout
+
+
+def regrid(inv: UObject, item: WrappedStruct, new_def: UObject, force: bool = False) -> bool:
+    """
+    Swaps the secure container for another tier, in place, keeping everything in it where it is.
+
+    Fails (without changing anything) if the new grid is smaller and something is in the cut-off
+    part, unless forced.
+    """
+    _, grid_mc = find_main_container(inv, item.ItemUID)
+    new_grid = new_def.ItemContainers[0]
+    cols_are_x, row_major = grid_layout(inv)
+    cols = new_grid.ContainerSize.X if cols_are_x else new_grid.ContainerSize.Y
+    rows = new_grid.ContainerSize.Y if cols_are_x else new_grid.ContainerSize.X
+
+    def index_of(r: int, c: int) -> int:
+        return r * cols + c if row_major else c * rows + r
+
+    if grid_mc is not None and len(grid_mc.ContainerElements) > 0:
+        el = grid_mc.ContainerElements[0]
+        old = {}
+        by_index = {}
+        for s in el.ContainerSlots:
+            entry = (s.Row, s.Column, bool(s.bEnabled), guid_key(s.HostingUID))
+            old[(s.Row, s.Column)] = entry
+            by_index[s.Index] = entry
+        if not force and any(
+            h != ZERO_GUID and (r >= rows or c >= cols) for r, c, _, h in old.values()
+        ):
+            return False
+
+        new_slots = []
+        for r in range(rows):
+            for c in range(cols):
+                prev = old.get((r, c))
+                hosting = prev[3] if prev is not None else ZERO_GUID
+                new_slots.append(
+                    unrealsdk.make_struct(
+                        "ContainerSlot",
+                        Index=index_of(r, c),
+                        Row=r,
+                        Column=c,
+                        bEnabled=prev[2] if prev is not None else True,
+                        HostingUID=unrealsdk.make_struct(
+                            "Guid", A=hosting[0], B=hosting[1], C=hosting[2], D=hosting[3]
+                        ),
+                    ),
+                )
+        new_slots.sort(key=lambda s: s.Index)
+
+        # Everything inside points at its top left slot by index
+        moves = []
+        for i, child in enumerate(grid_mc.ContainerItems):
+            if child.ContainerIndex != 0 or child.SlotIndex < 0:
+                continue
+            prev = by_index.get(child.SlotIndex)
+            if prev is not None:
+                moves.append((i, index_of(prev[0], prev[1])))
+
+        el.ContainerSettings = new_grid
+        el.ContainerSlots = new_slots
+        for i, new_index in moves:
+            grid_mc.ContainerItems[i].SlotIndex = new_index
+
+    item.ItemDefinition = new_def
+    try:
+        item.SoftItemDefinition = new_def
+    except Exception:  # noqa: BLE001
+        pass
+    return True
+
+
+def migrate_legacy(inv: UObject, item: WrappedStruct) -> None:
+    """Swaps the pre-tiers container for the first tier (or the first one its contents fit in)."""
+    for tier in range(len(TIERS)):
+        d = tier_def(tier)
+        if d is not None and regrid(inv, item, d):
+            logging.info(f"{LOG} Replaced the old secure container with the {TIERS[tier][0]}")
+            refresh_ui()
+            return
+    logging.error(f"{LOG} Couldn't replace the old secure container")
+
+
+# endregion
 
 
 last_inventory: list[WeakPointer | None] = [None]
@@ -587,6 +802,429 @@ def on_inventory_widget_init(obj: UObject, _args: WrappedStruct, _ret: Any, _fun
         traceback.print_exc()
 
 
+def refresh_ui() -> None:
+    """Rebuilds our slot on any open inventory screen (after the container changed tier)."""
+    for widget in unrealsdk.find_all(PLAYER_INV_WIDGET.split(".")[-1], exact=False):
+        if widget.Name.startswith("Default__"):
+            continue
+        try:
+            inject_ui(widget)
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+
+
+# endregion
+# region Icons
+
+ITEM_WIDGET = "/Script/Test_C.ItemWidget"
+INVENTORY_ITEM_WIDGET = "/Game/Blueprints/InventorySystem/Widgets/W_InventoryItem.W_InventoryItem_C"
+ICON_DIR = Path(tempfile.gettempdir()) / "IRRSDK" / "secure_container"
+
+icon_textures: list[WeakPointer | None] = [None] * len(TIERS)
+icon_widgets: list[WeakPointer] = []
+
+
+def icon_file(tier: int) -> Path | None:
+    """Extracts a tier's icon from the mod (which may be zipped) to a real file the engine can read."""
+    path = ICON_DIR / f"t{tier + 1}.png"
+    try:
+        data = resources.files(__package__).joinpath("icons", f"t{tier + 1}.png").read_bytes()
+        if not path.exists() or path.stat().st_size != len(data) or path.read_bytes() != data:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+    except Exception:  # noqa: BLE001
+        logging.error(f"{LOG} Couldn't extract the tier {tier + 1} icon")
+        traceback.print_exc()
+        return None
+    return path
+
+
+def icon_texture(tier: int, world_context: UObject) -> UObject | None:
+    """
+    A tier's icon texture. Imported textures aren't rooted, so once nothing shows them the garbage
+    collector takes them - they're just imported again when needed.
+    """
+    tex = weak_get(icon_textures[tier])
+    if tex is not None:
+        return tex
+    path = icon_file(tier)
+    if path is None:
+        return None
+    try:
+        lib = unrealsdk.find_class("KismetRenderingLibrary").ClassDefaultObject
+        tex = lib.ImportFileAsTexture2D(world_context, str(path))
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
+        tex = None
+    if tex is None:
+        logging.error(f"{LOG} Couldn't load the tier {tier + 1} icon")
+        return None
+    icon_textures[tier] = WeakPointer(tex)
+    return tex
+
+
+def apply_icon(widget: UObject) -> bool:
+    """Shows our icon on an item widget, if it's showing a secure container. Returns if it is."""
+    try:
+        tier = tier_of_def(widget.ContainerItem.ItemDefinition)
+    except Exception:  # noqa: BLE001
+        return False
+    if tier is None or tier < 0:
+        return False
+    tex = icon_texture(tier, widget)
+    if tex is None:
+        return True
+    image = widget.ItemImage
+    if image is None:
+        return True
+    try:
+        if not same(image.Brush.ResourceObject, tex):
+            image.SetBrushFromTexture(tex, False)
+        if not same(widget.IconTexture, tex):
+            widget.IconTexture = tex
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
+    return True
+
+
+def track_icon_widget(widget: UObject) -> None:
+    if not apply_icon(widget):
+        return
+    for weak in icon_widgets:
+        if same(weak(), widget):
+            return
+    icon_widgets.append(WeakPointer(widget))
+
+
+def reapply_icons() -> None:
+    """The game redraws item images from its own renders - keep putting ours back."""
+    alive_widgets = []
+    for weak in icon_widgets:
+        widget = weak()
+        if widget is not None and apply_icon(widget):
+            alive_widgets.append(weak)
+    icon_widgets[:] = alive_widgets
+
+
+def make_icon_hook(path: str) -> Any:
+    @hook(path, Type.POST)
+    def icon_hook(obj: UObject, _args: WrappedStruct, _ret: Any, _func: BoundFunction) -> None:
+        try:
+            track_icon_widget(obj)
+        except Exception:  # noqa: BLE001
+            pass
+
+    icon_hook.__name__ = "icon_" + path.rsplit(":", 1)[-1]
+    return icon_hook
+
+
+icon_hooks = [
+    make_icon_hook(f"{INVENTORY_ITEM_WIDGET}:InitItem"),
+    make_icon_hook(f"{INVENTORY_ITEM_WIDGET}:PreConstruct"),
+    make_icon_hook(f"{ITEM_WIDGET}:ReceiveSnap"),
+    make_icon_hook(f"{ITEM_WIDGET}:UpdateSnap"),
+    make_icon_hook(f"{ITEM_WIDGET}:OnItemChanged"),
+]
+
+# endregion
+# region Upgrade station
+
+HIDEOUT_LEVEL = "/Game/Maps/Gameplay/LVL_HideoutNew.LVL_HideoutNEW:PersistentLevel"
+# The workbench in the corner of the hideout, the one with the cardboard box and two PC towers
+WORKBENCH = HIDEOUT_LEVEL + ".StaticMeshActor_105"
+# Copied for the hold interaction's look and animation - a hold-to-boot-up terminal
+TERMINAL_OPTION = HIDEOUT_LEVEL + ".BP_Terminal_FANG_C_1.BP_TerminalInteraction.InteractionOption_0"
+INTERACTION_TARGET_PKG = "/Game/Blueprints/InteractionSystem/Framework/BP_InteractionTarget"
+INTERACTION_TARGET = INTERACTION_TARGET_PKG + ".BP_InteractionTarget_C"
+INTERACTION_MANAGER = "/Script/Test_C.InteractionManager"
+UPGRADE_ICON_PKG = "/Game/Blueprints/InteractionSystem/Textures/T_IRR_Interaction_UpgradeIcon"
+UPGRADE_ICON = UPGRADE_ICON_PKG + ".T_IRR_Interaction_UpgradeIcon"
+STATION_MESH_PKG = "/Game/Environment/Assets/Props/Tools/SM_Toolbox"
+STATION_MESH = STATION_MESH_PKG + ".SM_Toolbox"
+STASH_CLASS = "BP_InventoryStash_C"
+CASH_TAG = "Inventory.Items.Currency.Cash"
+
+# Where the toolbox goes, relative to the workbench: the free end on the right (from the side you
+# stand at), next to the cardboard box. The bench's top is at z 170.
+STATION_OFFSET = (-12.0, -68.0)
+BENCH_TOP_Z = 170.0
+STATION_YAW = 90.0
+STATION_MAX_SIZE = 60.0
+HOLD_TIME = 1.5
+
+station: dict[str, Any] = {"actor": None, "target": None, "option": None, "busy": False}
+
+free_upgrades = BoolOption(
+    "Free Upgrades",
+    False,
+    description="Upgrade the secure container at the toolbox without paying. Meant for testing.",
+)
+
+
+def statics() -> UObject:
+    return unrealsdk.find_class("GameplayStatics").ClassDefaultObject
+
+
+def make_transform(x: float, y: float, z: float, yaw: float = 0.0, scale: float = 1.0) -> WrappedStruct:
+    half = math.radians(yaw) / 2
+    return unrealsdk.make_struct(
+        "Transform",
+        Rotation=unrealsdk.make_struct("Quat", X=0.0, Y=0.0, Z=math.sin(half), W=math.cos(half)),
+        Translation=unrealsdk.make_struct("Vector", X=x, Y=y, Z=z),
+        Scale3D=unrealsdk.make_struct("Vector", X=scale, Y=scale, Z=scale),
+    )
+
+
+def find_object(cls: str, path: str) -> UObject | None:
+    try:
+        return unrealsdk.find_object(cls, path)
+    except ValueError:
+        return None
+
+
+def cash_inventories() -> list[UObject]:
+    """Where cash is kept: the stash, then what the player is carrying."""
+    out = []
+    try:
+        for stash in unrealsdk.find_all(STASH_CLASS, exact=False):
+            if stash.Name.startswith("Default__"):
+                continue
+            comp = getattr(stash, "BP_InventoryComponent", None)
+            if comp is not None:
+                out.append(comp)
+    except Exception:  # noqa: BLE001
+        pass
+    player = find_player_inventory()
+    if player is not None:
+        out.append(player)
+    return out
+
+
+def cash_count(invs: list[UObject]) -> int:
+    tag = make_tag(CASH_TAG)
+    total = 0
+    for inv in invs:
+        try:
+            total += int(inv.GetTotalItemCount(tag))
+        except Exception:  # noqa: BLE001
+            pass
+    return total
+
+
+def spend_cash(invs: list[UObject], amount: int) -> bool:
+    tag = make_tag(CASH_TAG)
+    left = amount
+    for inv in invs:
+        if left <= 0:
+            break
+        try:
+            have = int(inv.GetTotalItemCount(tag))
+            take = min(have, left)
+            if take > 0 and inv.RemoveItemByTag(tag, take):
+                left -= take
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+    return left <= 0
+
+
+def money(n: int) -> str:
+    return f"${n:,}"
+
+
+def station_text(note: str | None = None) -> tuple[str, str]:
+    """The prompt and the hold text to show at the station."""
+    inv = find_player_inventory()
+    _, tier = secure_item(inv) if inv is not None else (None, None)
+    if tier is None:
+        return "Secure container upgrades", "..."
+    if tier < 0:
+        tier = 0
+    if tier + 1 >= len(TIERS):
+        text = f"Your <Red>{TIERS[tier][0]}</> is fully upgraded"
+    else:
+        name, _, cols, rows, cost = TIERS[tier + 1]
+        price = "free" if free_upgrades.value else money(cost)
+        text = f"Hold <Red>F</> to upgrade to the <Red>{name}</> ({cols}x{rows}) - {price}"
+    if note:
+        text = f"{note} | {text}"
+    return text, "Upgrading..."
+
+
+def update_station_text(note: str | None = None) -> None:
+    """Updates the station's prompt. A note is shown in front of it for a few seconds."""
+    option = weak_get(station["option"])
+    if option is None:
+        return
+    now = time.monotonic()
+    if note is not None:
+        station["note"] = note
+        station["note_until"] = now + 5.0
+    elif now >= station.get("note_until", 0.0):
+        station["note"] = None
+    text, hold = station_text(station.get("note"))
+    if station.get("text") == (text, hold) and same(station.get("text_option"), option):
+        return
+    try:
+        option.DefaultDisplaySetting.InteractionText = text
+        option.HoldDisplaySetting.InteractionText = hold
+        station["text"] = (text, hold)
+        station["text_option"] = option
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
+
+
+def make_option(target: UObject) -> UObject | None:
+    template = find_object("InteractionOption", TERMINAL_OPTION)
+    option = unrealsdk.construct_object("InteractionOption", target, "IRRSDK_UpgradeSecureContainer")
+    option.InteractionType = 1  # Hold
+    if template is not None:
+        option.DefaultDisplaySetting = template.DefaultDisplaySetting
+        option.HoldDisplaySetting = template.HoldDisplaySetting
+        action = template.HoldInteractionSetting.Action
+        if action is not None:
+            option.HoldInteractionSetting.Action = unrealsdk.construct_object(
+                action.Class, option, "IRRSDK_UpgradeAnimation", 0, action
+            )
+    if option.HoldInteractionSetting.Action is None:
+        # The hold needs an action to run while holding
+        logging.error(f"{LOG} Couldn't find an animation for the upgrade station")
+        return None
+    option.HoldInteractionSetting.HoldTime = HOLD_TIME
+    option.HoldInteractionSetting.UseActionExecutionTime = False
+    icon = load(UPGRADE_ICON, UPGRADE_ICON_PKG, "Texture2D")
+    if icon is not None:
+        option.DefaultDisplaySetting.MarkerSetting.Texture = icon
+        option.HoldDisplaySetting.MarkerSetting.Texture = icon
+    return option
+
+
+def spawn_station() -> None:
+    """Puts the upgrade station (a toolbox) on the hideout workbench."""
+    bench = find_object("StaticMeshActor", WORKBENCH)
+    if bench is None:
+        return
+    mesh = load(STATION_MESH, STATION_MESH_PKG, "StaticMesh")
+    target_cls = load(INTERACTION_TARGET, INTERACTION_TARGET_PKG, "BlueprintGeneratedClass")
+    if mesh is None or target_cls is None:
+        return
+
+    loc = bench.K2_GetActorLocation()
+    box = mesh.GetBoundingBox()
+    size = max(box.Max.X - box.Min.X, box.Max.Y - box.Min.Y, 1.0)
+    scale = min(1.0, STATION_MAX_SIZE / size)
+    x = loc.X + STATION_OFFSET[0]
+    y = loc.Y + STATION_OFFSET[1]
+    z = BENCH_TOP_Z - box.Min.Z * scale
+    transform = make_transform(x, y, z, STATION_YAW, scale)
+
+    gs = statics()
+    actor = gs.BeginDeferredActorSpawnFromClass(
+        bench, unrealsdk.find_class("StaticMeshActor"), transform, 1, None, 1
+    )
+    if actor is None:
+        logging.error(f"{LOG} Couldn't spawn the upgrade station")
+        return
+    comp = actor.StaticMeshComponent
+    comp.SetMobility(2)  # Movable - a static component won't take a new mesh
+    comp.SetStaticMesh(mesh)
+    gs.FinishSpawningActor(actor, transform, 1)
+
+    identity = make_transform(0, 0, 0)
+    target = actor.AddComponentByClass(target_cls, False, identity, True)
+    option = make_option(target) if target is not None else None
+    if option is None:
+        actor.K2_DestroyActor()
+        return
+    target.InteractionOptions = [option]
+    target.DisabledOptions = []
+    actor.FinishAddComponent(target, False, identity)
+    try:
+        target.ToggleInteractionTarget(True)
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
+
+    station["actor"] = WeakPointer(actor)
+    station["target"] = WeakPointer(target)
+    station["option"] = WeakPointer(option)
+    update_station_text()
+    logging.info(f"{LOG} Added the upgrade station at ({x:.0f}, {y:.0f}, {z:.0f})")
+
+
+def check_station() -> None:
+    actor = weak_get(station["actor"])
+    if actor is not None:
+        update_station_text()
+        return
+    station["actor"] = station["target"] = station["option"] = None
+    spawn_station()
+
+
+def remove_station() -> None:
+    actor = weak_get(station["actor"])
+    if actor is not None:
+        try:
+            actor.K2_DestroyActor()
+        except Exception:  # noqa: BLE001
+            pass
+    station["actor"] = station["target"] = station["option"] = None
+
+
+def upgrade() -> None:
+    inv = find_player_inventory()
+    if inv is None:
+        return
+    item, tier = secure_item(inv)
+    if item is None or tier is None:
+        update_station_text("No secure container equipped")
+        return
+    tier = max(tier, 0)
+    if tier + 1 >= len(TIERS):
+        update_station_text()
+        return
+    name, _, _, _, cost = TIERS[tier + 1]
+    new_def = tier_def(tier + 1)
+    if new_def is None:
+        return
+
+    if not free_upgrades.value:
+        invs = cash_inventories()
+        have = cash_count(invs)
+        if have < cost:
+            update_station_text(f"Not enough cash ({money(have)} of {money(cost)})")
+            logging.info(f"{LOG} Not enough cash to upgrade: have {money(have)}, need {money(cost)}")
+            return
+        if not spend_cash(invs, cost):
+            logging.error(f"{LOG} Couldn't take the cash for the upgrade")
+            update_station_text("Couldn't take the cash")
+            return
+
+    if not regrid(inv, item, new_def, force=True):
+        logging.error(f"{LOG} Couldn't upgrade the secure container")
+        return
+    logging.info(f"{LOG} Upgraded the secure container to the {name}")
+    reapply_icons()
+    refresh_ui()
+    update_station_text(f"Upgraded to the <Red>{name}</>")
+
+
+@hook(f"{INTERACTION_MANAGER}:FinishInteractionWithTarget", Type.POST)
+def on_interaction_finished(_obj: UObject, args: WrappedStruct, _ret: Any, _func: BoundFunction) -> None:
+    target = weak_get(station["target"])
+    if target is None or not same(args.Target, target) or not args.bSuccess:
+        return
+    # It can be reported more than once (client and server)
+    if station["busy"]:
+        return
+    station["busy"] = True
+    try:
+        upgrade()
+    except Exception:  # noqa: BLE001
+        logging.error(f"{LOG} Upgrade failed")
+        traceback.print_exc()
+    finally:
+        run_on_game_thread(lambda: station.__setitem__("busy", False))
+
+
 # endregion
 # region Protection
 
@@ -673,6 +1311,15 @@ def tick(generation: int, last: float) -> None:
         except Exception:  # noqa: BLE001
             logging.error(f"{LOG} Inventory check failed")
             traceback.print_exc()
+        try:
+            check_station()
+        except Exception:  # noqa: BLE001
+            logging.error(f"{LOG} Upgrade station check failed")
+            traceback.print_exc()
+        try:
+            reapply_icons()
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
     run_on_game_thread(lambda: tick(generation, last))
 
 
@@ -690,8 +1337,13 @@ def on_enable() -> None:
 def on_disable() -> None:
     alive[0] += 1
     remove_ui()
+    remove_station()
 
 
 # endregion
 
-mod = build_mod(on_enable=on_enable, on_disable=on_disable, hooks=[on_inventory_widget_init, *guards, *context_guards])
+mod = build_mod(
+    on_enable=on_enable,
+    on_disable=on_disable,
+    hooks=[on_inventory_widget_init, on_interaction_finished, *icon_hooks, *guards, *context_guards],
+)
