@@ -33,7 +33,7 @@ from typing import Any
 
 import unrealsdk
 from keybinds.keybinds import run_on_game_thread
-from mods_base import BoolOption, build_mod, hook
+from mods_base import BoolOption, ButtonOption, build_mod, hook
 from unrealsdk import logging
 from unrealsdk.hooks import Block, Type
 from unrealsdk.unreal import BoundFunction, UObject, WeakPointer, WrappedStruct
@@ -572,6 +572,7 @@ def migrate_legacy(inv: UObject, item: WrappedStruct) -> None:
         d = tier_def(tier)
         if d is not None and regrid(inv, item, d):
             logging.info(f"{LOG} Replaced the old secure container with the {TIERS[tier][0]}")
+            save_inventory()
             refresh_ui()
             return
     logging.error(f"{LOG} Couldn't replace the old secure container")
@@ -843,6 +844,25 @@ def refresh_ui() -> None:
         except Exception:  # noqa: BLE001
             traceback.print_exc()
     state["next_icon_scan"] = 0.0
+
+
+INVENTORY_SAVE_SLOT = "InventorySaveGame"
+
+
+def save_inventory() -> None:
+    """
+    Saves the player inventory. The game saves its own copy, which only it updates as it moves
+    items around - so changes made by this mod are lost on reload unless saved straight away.
+    """
+    inv = find_player_inventory()
+    if inv is None:
+        return
+    try:
+        inv.RequestSaveInventory(INVENTORY_SAVE_SLOT, [], True)
+        logging.misc(f"{LOG} Saved the inventory")
+    except Exception:  # noqa: BLE001
+        logging.error(f"{LOG} Couldn't save the inventory")
+        traceback.print_exc()
 
 
 # endregion
@@ -1154,6 +1174,42 @@ free_upgrades = BoolOption(
     "Free Upgrades",
     False,
     description="Upgrade the secure container at the toolbox without paying. Meant for testing.",
+)
+
+
+def reset_to_first_tier(_option: Any = None) -> None:
+    inv = find_player_inventory()
+    if inv is None:
+        logging.warning(f"{LOG} Load into the game to reset the secure container")
+        return
+    item, tier = secure_item(inv)
+    if item is None:
+        logging.warning(f"{LOG} No secure container equipped")
+        return
+    if tier == 0:
+        logging.info(f"{LOG} The secure container is already the {TIERS[0][0]}")
+        return
+    if not regrid(inv, item, tier_def(0)):
+        logging.warning(
+            f"{LOG} Couldn't reset the secure container - move the items in it into its top left "
+            f"{TIERS[0][1]}x{TIERS[0][2]} first",
+        )
+        update_station_text("Empty the secure container to reset it")
+        return
+    logging.info(f"{LOG} Reset the secure container to the {TIERS[0][0]}")
+    save_inventory()
+    reapply_icons()
+    refresh_ui()
+    update_station_text(f"Reset to the <Red>{TIERS[0][0]}</>")
+
+
+reset_button = ButtonOption(
+    "Reset To Field Case",
+    on_press=lambda opt: run_on_game_thread(reset_to_first_tier),
+    description=(
+        "Turns the secure container back into the Field Case (2x2). Anything in it has to fit in "
+        "the top left 2x2, or the reset is refused. Upgrades aren't refunded."
+    ),
 )
 
 
@@ -1500,6 +1556,7 @@ def upgrade() -> None:
         logging.error(f"{LOG} Couldn't upgrade the secure container")
         return
     logging.info(f"{LOG} Upgraded the secure container to the {name}")
+    save_inventory()
     reapply_icons()
     refresh_ui()
     update_station_text(f"Upgraded to the <Red>{name}</>")
