@@ -333,6 +333,14 @@ def ensure_slot_entry() -> int:
 
 
 def find_player_inventory() -> UObject | None:
+    """The local player's inventory. Cached - searching every object is too slow to do often."""
+    inv = weak_get(state.get("player_inv"))
+    if inv is not None:
+        return inv
+    now = time.monotonic()
+    if now < state.get("next_inv_search", 0.0):
+        return None
+    state["next_inv_search"] = now + 1.0
     try:
         cls = unrealsdk.find_class(PLAYER_CHARACTER)
     except ValueError:
@@ -345,7 +353,10 @@ def find_player_inventory() -> UObject | None:
                 continue
         except Exception:  # noqa: BLE001
             pass
-        return ch.BP_InventoryComponent
+        inv = ch.BP_InventoryComponent
+        if inv is not None:
+            state["player_inv"] = WeakPointer(inv)
+        return inv
     return None
 
 
@@ -753,6 +764,7 @@ def inject_ui(widget: UObject) -> None:
         copy_slot(backpack_slot.Slot, gear_slot)
         logging.info(f"{LOG} Added the secure container to the inventory screen")
 
+    state["slot_widget"] = WeakPointer(slot_widget)
     match_slot_look(backpack_slot, slot_widget)
     # The container never leaves its slot, so there's nothing to drag it to, and no right-click menu
     slot_widget.bAllowDragAndDrop = False
@@ -910,21 +922,30 @@ background_ref: list[WeakPointer | None] = [None]
 
 
 def find_background_ref() -> UObject | None:
-    """Another item in a gear slot, to copy the dark slot background from."""
+    """An item in another gear slot, to copy the dark slot background from."""
     ref = weak_get(background_ref[0])
     if ref is not None:
         return ref
-    for widget in unrealsdk.find_all("W_InventoryItem_C", exact=False):
-        try:
-            if widget.Name.startswith("Default__") or "W_EquipToContainer_C" not in widget._path_name():
-                continue
-            d = widget.ContainerItem.ItemDefinition
-            if d is None or tier_of_def(d) is not None or widget.ItemBackground is None:
-                continue
-        except Exception:  # noqa: BLE001
+    slot = weak_get(state.get("slot_widget"))
+    if slot is None:
+        return None
+    try:
+        column = slot.GetParent()
+        siblings = [column.GetChildAt(i) for i in range(column.GetChildrenCount())]
+    except Exception:  # noqa: BLE001
+        return None
+    for sibling in siblings:
+        if sibling is None or same(sibling, slot):
             continue
-        background_ref[0] = WeakPointer(widget)
-        return widget
+        for widget in item_widgets_in(sibling):
+            try:
+                d = widget.ContainerItem.ItemDefinition
+                if d is None or tier_of_def(d) is not None or widget.ItemBackground is None:
+                    continue
+            except Exception:  # noqa: BLE001
+                continue
+            background_ref[0] = WeakPointer(widget)
+            return widget
     return None
 
 
@@ -961,15 +982,43 @@ def track_icon_widget(widget: UObject) -> None:
     icon_widgets.append(WeakPointer(widget))
 
 
+def item_widgets_in(user_widget: UObject | None) -> list[UObject]:
+    """The item widgets inside a widget (e.g. a gear slot)."""
+    out: list[UObject] = []
+    if user_widget is None:
+        return out
+    try:
+        root = user_widget.WidgetTree.RootWidget
+    except Exception:  # noqa: BLE001
+        return out
+
+    def walk(w: UObject | None, depth: int) -> None:
+        if w is None or depth > 12:
+            return
+        if w.Class.Name == "W_InventoryItem_C":
+            out.append(w)
+            return
+        try:
+            for i in range(w.GetChildrenCount()):
+                walk(w.GetChildAt(i), depth + 1)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            walk(w.GetContent(), depth + 1)
+        except Exception:  # noqa: BLE001
+            pass
+
+    walk(root, 0)
+    return out
+
+
 def scan_icon_widgets() -> None:
-    """Picks up item widgets showing a secure container that the hooks missed."""
+    """Picks up the item widget in our slot, in case the hooks missed it."""
     now = time.monotonic()
     if now < state.get("next_icon_scan", 0.0):
         return
     state["next_icon_scan"] = now + 2.0
-    for widget in unrealsdk.find_all("W_InventoryItem_C", exact=False):
-        if widget.Name.startswith("Default__"):
-            continue
+    for widget in item_widgets_in(weak_get(state.get("slot_widget"))):
         track_icon_widget(widget)
 
 
@@ -1006,6 +1055,10 @@ def hide_world_actor() -> None:
     Equipped gear gets a model on the character. The container has no place on it (it's a copy of
     the Key & Intel Case), so its model just floats around - hide it.
     """
+    now = time.monotonic()
+    if now < state.get("next_hide", 0.0):
+        return
+    state["next_hide"] = now + 3.0
     inv = find_player_inventory()
     if inv is None:
         return
