@@ -6,22 +6,22 @@
     {
       "id": "enhanced_actions",
       "name": "Enhanced Actions",
-      "version": "1.3.5",
+      "version": "1.3.6",
       "author": "IRRSDK",
       "description": "Do more while moving: reload, swap gear and check your mag while sprinting, and cancel item draws.",
       "download": "dist/enhanced_actions.sdkmod",
-      "sha256": "f6fd04985a98790b50424702258d67e3874372a39937e9a6de83c7f27a97aa3f",
+      "sha256": "a740d95af3e77c452f486b2fce4d5f29ec6733b07840b4d0ee345d0e15572c10",
       "size": 9013
     },
     {
       "id": "inventory_localization_fix",
       "name": "Inventory Localization Fix",
-      "version": "1.1.3",
+      "version": "1.1.4",
       "author": "IRRSDK",
       "description": "Fixes the inconsistent capitalization of the gear slot titles.",
       "download": "dist/inventory_localization_fix.sdkmod",
-      "sha256": "509130f3265d9aae148787a7204e244d18505cf4fc6aafb08378fa98c6c04fb8",
-      "size": 2456,
+      "sha256": "fee11bcb37d57591b8926535b0d56e2ec3254b327d777b221897c5bed31b8e67",
+      "size": 2457,
       "replaces": [
         "gear_title_case"
       ]
@@ -29,12 +29,12 @@
     {
       "id": "mag_check_counter",
       "name": "Mag Check Counter",
-      "version": "1.2.4",
+      "version": "1.2.5",
       "author": "IRRSDK",
       "description": "Shows the exact number of rounds left when you check a magazine.",
       "download": "dist/mag_check_counter.sdkmod",
-      "sha256": "4b4ea1da44da4feaa07c4a66d4ea58844935a0ea7a43fa7d7446cb219aab6178",
-      "size": 3023
+      "sha256": "3f1a460caa7ed1dbc53f940c81b336d1c5a1bccf909b7307ad9219b0911c7942",
+      "size": 3024
     }
   ]
 }
