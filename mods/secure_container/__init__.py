@@ -919,6 +919,15 @@ def apply_icon(widget: UObject) -> bool:
                 mid.SetTextureParameterValue(param.ParameterInfo.Name, tex)
         if not same(widget.IconTexture, tex):
             widget.IconTexture = tex
+        if not widget.bIsLoaded:
+            # The game hides the image behind a loading spinner until it has loaded the item's
+            # own icon, which doesn't always happen for ours - we've supplied the icon, so finish
+            # the loading ourselves
+            widget.bIsLoaded = True
+            image.SetVisibility(4)  # SelfHitTestInvisible
+            pending = getattr(widget, "ItemPending", None)
+            if pending is not None:
+                pending.SetVisibility(1)  # Collapsed
     except Exception:  # noqa: BLE001
         traceback.print_exc()
     return True
