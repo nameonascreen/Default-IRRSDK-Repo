@@ -6,6 +6,7 @@ one click.
 
 | Mod | Description |
 |---|---|
+| Enhanced Actions | Do more while moving: reload, swap gear and check your mag while sprinting, and cancel item draws. |
 | Inventory Localization Fix | Fixes the inconsistent capitalization of the gear slot titles. |
 | Mag Check Counter | Shows the exact number of rounds left when you check a magazine. |
 
