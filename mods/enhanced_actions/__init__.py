@@ -96,9 +96,11 @@ gear_cancel = BoolOption(
     ),
 )
 
-# Option -> (edits, whether it's a sprint option that's suspended during tactical sprints)
-OPTION_EDITS: dict[BoolOption, tuple[tuple[Edit, ...], bool]] = {
-    sprint_reload: (
+# (option, its edits, whether it's a sprint option that's suspended during tactical sprints)
+# A list rather than a dict, since options aren't hashable
+OPTION_EDITS: list[tuple[BoolOption, tuple[Edit, ...], bool]] = [
+    (
+        sprint_reload,
         (
             Edit("SGA_Reload_C", INTERRUPTS, remove=(WANTS_TO_RUN,)),
             Edit("SGA_Reload_C", BLOCKS, remove=(WANTS_TO_RUN,)),
@@ -107,14 +109,16 @@ OPTION_EDITS: dict[BoolOption, tuple[tuple[Edit, ...], bool]] = {
         ),
         True,
     ),
-    sprint_gear_swap: (
+    (
+        sprint_gear_swap,
         (
             *(Edit(a, INTERRUPTS, remove=(WANTS_TO_RUN,)) for a in EQUIP_ABILITIES),
             Edit("SGA_Run_C", BLOCKED_BY, remove=(CHANGING_SLOT,)),
         ),
         True,
     ),
-    sprint_mag_check: (
+    (
+        sprint_mag_check,
         (
             Edit("SGA_CheckAmmo_C", INTERRUPTS, remove=(WANTS_TO_RUN,)),
             Edit("SGA_CheckAmmo_C", REMOVES_BUFFERED, remove=(WANTS_TO_RUN,)),
@@ -122,7 +126,8 @@ OPTION_EDITS: dict[BoolOption, tuple[tuple[Edit, ...], bool]] = {
         ),
         True,
     ),
-    gear_cancel: (
+    (
+        gear_cancel,
         tuple(
             edit
             for a in EQUIP_ABILITIES
@@ -134,7 +139,7 @@ OPTION_EDITS: dict[BoolOption, tuple[tuple[Edit, ...], bool]] = {
         ),
         False,
     ),
-}
+]
 
 # endregion
 # region Applying edits
@@ -263,7 +268,7 @@ frames_without_player = [0]
 
 def wanted_edits(tac_sprinting: bool) -> frozenset[Edit]:
     edits: set[Edit] = set()
-    for option, (option_edits, is_sprint_option) in OPTION_EDITS.items():
+    for option, option_edits, is_sprint_option in OPTION_EDITS:
         if option.value and not (is_sprint_option and tac_sprinting):
             edits.update(option_edits)
     return frozenset(edits)
