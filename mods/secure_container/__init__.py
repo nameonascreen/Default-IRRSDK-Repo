@@ -827,24 +827,22 @@ def refresh_ui() -> None:
     """
     Updates our slot on the inventory screen after the container changed tier.
 
-    Initializing the slot again picks up the new tier, and adds a grid for it next to the old one -
-    so take the old grid out afterwards. (Clearing it first, or rebuilding the whole screen, leaves
-    the slot empty.)
+    A slot only reads its item the first time it's initialized, so take ours (and its grid
+    section) out and add fresh ones - the same as happens when the mod is reloaded. (Clearing the
+    grid, or rebuilding the whole screen, leaves the slot empty.)
     """
+    remove_ui()
+    state["slot_widget"] = None
+    background_ref[0] = None
+    icon_widgets.clear()
     for widget in unrealsdk.find_all(PLAYER_INV_WIDGET.split(".")[-1], exact=False):
         if widget.Name.startswith("Default__"):
             continue
         try:
-            slot_widget = find_slot_widget(widget.BackpackSlot.GetParent())
-            holder = slot_widget.OverrideEquipToBox if slot_widget is not None else None
-            old = [holder.GetChildAt(i) for i in range(holder.GetChildrenCount())] if holder else []
             inject_ui(widget)
-            if holder is not None and holder.GetChildrenCount() > len(old):
-                for child in old:
-                    if child is not None:
-                        child.RemoveFromParent()
         except Exception:  # noqa: BLE001
             traceback.print_exc()
+    state["next_icon_scan"] = 0.0
 
 
 # endregion
