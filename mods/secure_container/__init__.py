@@ -892,16 +892,12 @@ def apply_icon(widget: UObject) -> bool:
     tex = icon_texture(tier, widget)
     if tex is None:
         return True
-    ours = [weak_get(w) for w in icon_textures]
     try:
         for param in mid.TextureParameterValues:
-            current = param.ParameterValue
-            if current is None or same(current, tex):
-                continue
-            is_render = "RenderTarget" in current.Class.Name
-            is_old_icon = any(same(current, t) for t in ours if t is not None)
-            if is_render or is_old_icon:
+            if not same(param.ParameterValue, tex):
                 mid.SetTextureParameterValue(param.ParameterInfo.Name, tex)
+        if not same(widget.IconTexture, tex):
+            widget.IconTexture = tex
     except Exception:  # noqa: BLE001
         traceback.print_exc()
     return True
@@ -919,6 +915,18 @@ def track_icon_widget(widget: UObject) -> None:
     icon_widgets.append(WeakPointer(widget))
 
 
+def scan_icon_widgets() -> None:
+    """Picks up item widgets showing a secure container that the hooks missed."""
+    now = time.monotonic()
+    if now < state.get("next_icon_scan", 0.0):
+        return
+    state["next_icon_scan"] = now + 2.0
+    for widget in unrealsdk.find_all("W_InventoryItem_C", exact=False):
+        if widget.Name.startswith("Default__"):
+            continue
+        track_icon_widget(widget)
+
+
 def reapply_icons() -> None:
     """The game redraws item images from its own renders - keep putting ours back."""
     alive_widgets = []
@@ -927,6 +935,55 @@ def reapply_icons() -> None:
         if widget is not None and apply_icon(widget):
             alive_widgets.append(weak)
     icon_widgets[:] = alive_widgets
+
+
+def update_def_icons() -> None:
+    """Points each tier's item definition at its icon, which is where item widgets get it from."""
+    for tier in range(len(TIERS)):
+        d = weak_get(state["tier_defs"][tier])
+        if d is None:
+            continue
+        tex = icon_texture(tier, d)
+        if tex is None:
+            continue
+        snap = d.ItemAppearance.SnapSettings
+        try:
+            current = snap.ItemIcon
+        except Exception:  # noqa: BLE001
+            current = None
+        if not same(current, tex):
+            snap.ItemIcon = tex
+
+
+def hide_world_actor() -> None:
+    """
+    Equipped gear gets a model on the character. The container has no place on it (it's a copy of
+    the Key & Intel Case), so its model just floats around - hide it.
+    """
+    inv = find_player_inventory()
+    if inv is None:
+        return
+    item, _ = secure_item(inv)
+    if item is None:
+        return
+    actors = []
+    try:
+        actor = inv.GetActorByUID(item.ItemUID)
+        if actor is not None:
+            actors.append(actor)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        actors.extend(a for a in inv.GetAllChildActors(item.ItemUID) if a is not None)
+    except Exception:  # noqa: BLE001
+        pass
+    for actor in actors:
+        try:
+            if not actor.bHidden:
+                actor.SetActorHiddenInGame(True)
+                actor.SetActorEnableCollision(False)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def make_icon_hook(path: str) -> Any:
@@ -1403,10 +1460,11 @@ def tick(generation: int, last: float) -> None:
         except Exception:  # noqa: BLE001
             logging.error(f"{LOG} Upgrade station check failed")
             traceback.print_exc()
-        try:
-            reapply_icons()
-        except Exception:  # noqa: BLE001
-            traceback.print_exc()
+        for step in (update_def_icons, scan_icon_widgets, reapply_icons, hide_world_actor):
+            try:
+                step()
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
     run_on_game_thread(lambda: tick(generation, last))
 
 
