@@ -1050,41 +1050,6 @@ def update_def_icons() -> None:
             snap.ItemIcon = tex
 
 
-def hide_world_actor() -> None:
-    """
-    Equipped gear gets a model on the character. The container has no place on it (it's a copy of
-    the Key & Intel Case), so its model just floats around - hide it.
-    """
-    now = time.monotonic()
-    if now < state.get("next_hide", 0.0):
-        return
-    state["next_hide"] = now + 3.0
-    inv = find_player_inventory()
-    if inv is None:
-        return
-    item, _ = secure_item(inv)
-    if item is None:
-        return
-    actors = []
-    try:
-        actor = inv.GetActorByUID(item.ItemUID)
-        if actor is not None:
-            actors.append(actor)
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        actors.extend(a for a in inv.GetAllChildActors(item.ItemUID) if a is not None)
-    except Exception:  # noqa: BLE001
-        pass
-    for actor in actors:
-        try:
-            if not actor.bHidden:
-                actor.SetActorHiddenInGame(True)
-                actor.SetActorEnableCollision(False)
-        except Exception:  # noqa: BLE001
-            pass
-
-
 def make_icon_hook(path: str) -> Any:
     @hook(path, Type.POST)
     def icon_hook(obj: UObject, _args: WrappedStruct, _ret: Any, _func: BoundFunction) -> None:
@@ -1560,7 +1525,7 @@ def tick(generation: int, last: float) -> None:
         except Exception:  # noqa: BLE001
             logging.error(f"{LOG} Upgrade station check failed")
             traceback.print_exc()
-        for step in (update_def_icons, scan_icon_widgets, reapply_icons, hide_world_actor):
+        for step in (update_def_icons, scan_icon_widgets, reapply_icons):
             try:
                 step()
             except Exception:  # noqa: BLE001
