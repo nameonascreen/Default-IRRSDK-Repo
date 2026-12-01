@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
+from dataclasses import field as dc_field
 from typing import TYPE_CHECKING, Any
 
 import unrealsdk
@@ -399,6 +400,8 @@ class Reversal:
     slot: str
     # True if reversing a draw (the item goes back away), False if reversing a holster
     is_draw: bool = False
+    # The montages' original (forward) play rates
+    rates: list[float] = dc_field(default_factory=list[float])
 
 
 reversal: list[Reversal | None] = [None]
@@ -454,20 +457,82 @@ def anim_instances(character: UObject) -> list[UObject]:
     return out
 
 
+def notify_time(event: Any) -> float:
+    """Gets the time (in the montage) of an anim notify event, from its linkable element data."""
+    method = int(event.CachedLinkMethod)
+    value = float(event.LinkValue)
+    if method == 1:  # Relative to its segment
+        return float(event.SegmentBeginTime) + value
+    if method == 2:  # Proportional through its segment  # noqa: PLR2004
+        return float(event.SegmentBeginTime) + value * float(event.SegmentLength)
+    return value  # Absolute
+
+
+def equip_window_start(montage: UObject) -> float | None:
+    """
+    When the montage's item swap window (the Notify_EquipWeapon notify state, during which the
+    item is put into / taken out of your hands) starts, or None if it has none.
+    """
+    try:
+        times = [
+            notify_time(event)
+            for event in montage.Notifies
+            if "EquipWeapon" in str(event.NotifyName)
+            or (
+                event.NotifyStateClass is not None
+                and "EquipWeapon" in event.NotifyStateClass.Class.Name
+            )
+        ]
+    except Exception:  # noqa: BLE001
+        logging.dev_warning("[Enhanced Actions] Couldn't read a montage's notifies")
+        return None
+    return min(times) if times else None
+
+
+def set_rate(current: Reversal, sign: float) -> None:
+    for (weak_anim, weak_montage), rate in zip(current.montages, current.rates, strict=True):
+        anim, montage = weak_anim(), weak_montage()
+        if anim is not None and montage is not None and anim.Montage_IsPlaying(montage):
+            anim.Montage_SetPlayRate(montage, sign * rate)
+
+
+def redirect_reversal(current: Reversal, target: str) -> None:
+    """
+    Another item was picked while reversing. Switching away from an item coming back (or back to
+    an item going away) means it should carry on the way it was originally going - so play forward
+    again and let the game take it from there.
+    """
+    resume = (not current.is_draw and target != current.slot) or (
+        current.is_draw and target == current.slot
+    )
+    if not resume:
+        # Draw reversal + switching to yet another item: keep reversing, the game re-queues it
+        return
+    logging.dev_warning(f"[Enhanced Actions] Resuming the {'draw' if current.is_draw else 'holster'}")
+    set_rate(current, 1.0)
+    reversal[0] = None
+
+
 @hook("/Script/Test_C.GameplayAbilityComponent:OnGameplayAbilityCommitted", Type.POST)
 def on_ability_committed(obj: UObject, args: WrappedStruct, _ret: Any, _func: BoundFunction) -> None:
-    if not gear_cancel.value or reversal[0] is not None:
+    if not gear_cancel.value:
         return
     comp = player.component() if player.component is not None else None
     ability = args.GameplayAbility
     if not same(obj, comp) or ability is None or ability.Class.Name not in EQUIP_ABILITIES:
         return
+    target = str(ability.TagToTriggerAbility.TagName)
+
+    current = reversal[0]
+    if current is not None:
+        redirect_reversal(current, target)
+        return
+
     character = comp.Outer
     equipment = getattr(character, "BP_EquipmentComponent", None)
     if equipment is None:
         return
     phase = int(equipment.GetSwapPhase())
-    target = str(ability.TagToTriggerAbility.TagName)
     held = str(equipment.GetEquippedSlot().TagName)
     if phase == SWAP_PHASE_HOLSTERING:
         # Going back to the item being put away (which is still equipped until it's done)
@@ -486,19 +551,38 @@ def on_ability_committed(obj: UObject, args: WrappedStruct, _ret: Any, _func: Bo
 
     # Whatever's playing on the character (and the weapon) right now is the put-away / draw
     # animation. (The swap's "pending" montage set is cleared once they start, so it can't be used.)
-    playing: list[tuple[WeakPointer, WeakPointer]] = []
+    found: list[tuple[UObject, UObject]] = []
     for anim in anim_instances(character):
         montage = anim.GetCurrentActiveMontage()
         if montage is not None and anim.Montage_IsPlaying(montage):
-            anim.Montage_SetPlayRate(montage, -REVERSE_RATE)
-            playing.append((WeakPointer(anim), WeakPointer(montage)))
-            logging.dev_warning(
-                f"[Enhanced Actions] Reversing {montage.Name} on {anim.Class.Name} at"
-                f" {anim.Montage_GetPosition(montage):.2f}s",
-            )
-    if not playing:
+            found.append((anim, montage))
+    if not found:
         logging.dev_warning("[Enhanced Actions] No animation found to reverse")
         return
+
+    if not is_draw:
+        # Once a holster reaches its swap window the item is on its way out of your hands, and
+        # reversing from there leaves it half put away - let the game finish it normally
+        for anim, montage in found:
+            window = equip_window_start(montage)
+            if window is not None and float(anim.Montage_GetPosition(montage)) >= window:
+                logging.dev_warning(
+                    f"[Enhanced Actions] Too late to reverse {montage.Name}"
+                    f" ({float(anim.Montage_GetPosition(montage)):.2f}s, window at {window:.2f}s)",
+                )
+                return
+
+    playing: list[tuple[WeakPointer, WeakPointer]] = []
+    rates: list[float] = []
+    for anim, montage in found:
+        rate = abs(float(anim.Montage_GetPlayRate(montage))) or 1.0
+        anim.Montage_SetPlayRate(montage, -rate * REVERSE_RATE)
+        playing.append((WeakPointer(anim), WeakPointer(montage)))
+        rates.append(rate)
+        logging.dev_warning(
+            f"[Enhanced Actions] Reversing {montage.Name} on {anim.Class.Name} at"
+            f" {float(anim.Montage_GetPosition(montage)):.2f}s",
+        )
 
     reversal[0] = Reversal(
         WeakPointer(equipment),
@@ -506,6 +590,7 @@ def on_ability_committed(obj: UObject, args: WrappedStruct, _ret: Any, _func: Bo
         time.monotonic() + REVERSE_TIMEOUT,
         held if is_draw else target,
         is_draw,
+        rates,
     )
     run_on_game_thread(poll_reversal)
 
@@ -514,7 +599,7 @@ def poll_reversal() -> None:
     """Runs every frame while reversing, finishing the swap once the animation is back at the start."""
     current = reversal[0]
     if current is None:
-        return
+        return  # Finished, or resumed forward by picking another item
     equipment = current.equipment()
     if equipment is None:
         reversal[0] = None
