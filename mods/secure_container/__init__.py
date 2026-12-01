@@ -1038,6 +1038,24 @@ def scan_icon_widgets() -> None:
         track_icon_widget(widget)
 
 
+def icon_needs_fixing(widget: UObject) -> bool:
+    """Cheap check, done every frame, for the game having hidden our icon again."""
+    try:
+        if not widget.bIsLoaded or widget.ItemImage.GetVisibility() != 4:
+            return True
+        spinner = widget.ItemRobber
+        return spinner is not None and spinner.GetVisibility() != 1
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def fix_icons_now() -> None:
+    for weak in icon_widgets:
+        widget = weak()
+        if widget is not None and icon_needs_fixing(widget):
+            apply_icon(widget)
+
+
 def reapply_icons() -> None:
     """The game redraws item images from its own renders - keep putting ours back."""
     alive_widgets = []
@@ -1076,6 +1094,10 @@ def make_icon_hook(path: str) -> Any:
             track_icon_widget(obj)
         except Exception:  # noqa: BLE001
             return
+        try:
+            apply_icon(obj)
+        except Exception:  # noqa: BLE001
+            pass
         weak = WeakPointer(obj)
         run_on_game_thread(lambda: (w := weak()) is not None and apply_icon(w))
 
@@ -1084,6 +1106,8 @@ def make_icon_hook(path: str) -> Any:
 
 
 icon_hooks = [
+    make_icon_hook(f"{INVENTORY_ITEM_WIDGET}:Construct"),
+    make_icon_hook(f"{ITEM_WIDGET}:UpdateSnap"),
     make_icon_hook(f"{INVENTORY_ITEM_WIDGET}:InitItem"),
     make_icon_hook(f"{INVENTORY_ITEM_WIDGET}:UpdateBackground"),
     make_icon_hook(f"{ITEM_WIDGET}:ReceiveSnap"),
@@ -1580,6 +1604,10 @@ def tick(generation: int, last: float) -> None:
                 step()
             except Exception:  # noqa: BLE001
                 traceback.print_exc()
+    try:
+        fix_icons_now()
+    except Exception:  # noqa: BLE001
+        pass
     run_on_game_thread(lambda: tick(generation, last))
 
 
