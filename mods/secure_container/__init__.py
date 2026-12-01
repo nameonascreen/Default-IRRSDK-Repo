@@ -33,7 +33,7 @@ from typing import Any
 
 import unrealsdk
 from keybinds.keybinds import run_on_game_thread
-from mods_base import BoolOption, ButtonOption, build_mod, hook
+from mods_base import BoolOption, ButtonOption, HiddenOption, build_mod, hook
 from unrealsdk import logging
 from unrealsdk.hooks import Block, Type
 from unrealsdk.unreal import BoundFunction, UObject, WeakPointer, WrappedStruct
@@ -599,6 +599,7 @@ def check_inventory() -> None:
     if mc is None:
         return
     ensure_item(inv, mc)
+    check_pending_reset()
 
 
 # endregion
@@ -1177,38 +1178,58 @@ free_upgrades = BoolOption(
 )
 
 
-def reset_to_first_tier(_option: Any = None) -> None:
+reset_pending = HiddenOption("reset_pending", False)
+
+
+def request_reset() -> None:
+    """The reset button. The mods menu is on the main menu, where there's no inventory loaded, so
+    the reset is remembered and done the next time the inventory is."""
+    if find_player_inventory() is not None and reset_to_first_tier():
+        return
+    reset_pending.value = True
+    reset_pending.save()
+    logging.info(f"{LOG} The secure container will be reset to the {TIERS[0][0]} when you load in")
+
+
+def reset_to_first_tier() -> bool:
+    """Resets the container. Returns False if it can't be done right now."""
     inv = find_player_inventory()
     if inv is None:
-        logging.warning(f"{LOG} Load into the game to reset the secure container")
-        return
+        return False
     item, tier = secure_item(inv)
     if item is None:
-        logging.warning(f"{LOG} No secure container equipped")
-        return
+        return False
     if tier == 0:
         logging.info(f"{LOG} The secure container is already the {TIERS[0][0]}")
-        return
+        return True
     if not regrid(inv, item, tier_def(0)):
         logging.warning(
             f"{LOG} Couldn't reset the secure container - move the items in it into its top left "
             f"{TIERS[0][1]}x{TIERS[0][2]} first",
         )
         update_station_text("Empty the secure container to reset it")
-        return
+        return True
     logging.info(f"{LOG} Reset the secure container to the {TIERS[0][0]}")
     save_inventory()
     reapply_icons()
     refresh_ui()
     update_station_text(f"Reset to the <Red>{TIERS[0][0]}</>")
+    return True
+
+
+def check_pending_reset() -> None:
+    if reset_pending.value and reset_to_first_tier():
+        reset_pending.value = False
+        reset_pending.save()
 
 
 reset_button = ButtonOption(
     "Reset To Field Case",
-    on_press=lambda opt: run_on_game_thread(reset_to_first_tier),
+    on_press=lambda _opt: run_on_game_thread(request_reset),
     description=(
-        "Turns the secure container back into the Field Case (2x2). Anything in it has to fit in "
-        "the top left 2x2, or the reset is refused. Upgrades aren't refunded."
+        "Turns the secure container back into the Field Case (2x2) the next time you load in (or "
+        "straight away, if you're in game). Anything in it has to fit in the top left 2x2, or the "
+        "reset is refused. Upgrades aren't refunded."
     ),
 )
 
