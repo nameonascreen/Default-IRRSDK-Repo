@@ -127,9 +127,15 @@ def item_def() -> UObject | None:
 
 
 def is_secure_item(item: WrappedStruct) -> bool:
-    d = item_def()
+    """Checks if an item is the secure container (by definition, or by its UID)."""
     try:
-        return d is not None and same(item.ItemDefinition, d)
+        d = item_def()
+        if d is not None and same(item.ItemDefinition, d):
+            return True
+        if item.ItemDefinition is not None and item.ItemDefinition.Name == ITEM_DEF_NAME:
+            return True
+        uid = state.get("item_uid")
+        return uid is not None and guid_key(item.ItemUID) == uid
     except Exception:  # noqa: BLE001
         return False
 
@@ -321,8 +327,10 @@ def ensure_item(inv: UObject, mc: WrappedStruct) -> None:
     d = ensure_item_def()
     if d is None:
         return
-    if any(same(it.ItemDefinition, d) for it in mc.ContainerItems):
-        return
+    for it in mc.ContainerItems:
+        if same(it.ItemDefinition, d):
+            state["item_uid"] = guid_key(it.ItemUID)
+            return
     if len(mc.ContainerItems) > 0:
         # Something else is in the slot (e.g. a save from a different version) - leave it alone
         return
@@ -517,11 +525,12 @@ def inject_ui(widget: UObject) -> None:
                 "EquipToBackgroundBrush",
                 "KeyInfo",
                 "bAllowTooltip",
-                "bAllowDragAndDrop",
                 "bAllowContextMenu",
                 "bAllowHover",
             ),
         )
+        # The container never leaves its slot, so there's nothing to drag it to
+        slot_widget.bAllowDragAndDrop = False
         slot_widget.Headline = SLOT_HEADLINE
         slot_widget.OverrideEquipToBox = holder
         gear_slot = insert_child(gear_column, gear_column.GetChildIndex(backpack_slot) + 1, slot_widget)
@@ -608,6 +617,43 @@ def make_guard(func_name: str, arg_names: tuple[str, ...]) -> Any:
 
 guards = [make_guard(name, args) for name, args in PROTECTED_ARGS.items()]
 
+# Item context menu entries (discard, sell, drop...). Only these are allowed on the container.
+ALLOWED_CONTEXTS = {"U_OpenItem_C", "U_InspectItem_C", "U_FindItem_C", "U_LinkedSearch_C"}
+CONTEXTS_DIR = "/Game/Blueprints/InventorySystem/Objects/ItemContexts"
+CONTEXT_CLASSES = (
+    "U_AddToFavorites", "U_Consume", "U_Deliver", "U_Discard", "U_Drop", "U_Equip", "U_Expand",
+    "U_Modify", "U_PurchaseItem", "U_RemoveFromFavorites", "U_Repair", "U_Replace", "U_RollUp",
+    "U_Sell", "U_SplitItem", "U_UnEquip", "U_UnloadAmmo", "U_UnloadMagazine", "U_UseGadget",
+    "U_UseInventoryItem",
+)
+CONTEXT_FUNCS = ("ShouldAddToContextList", "IsValidContext", "HasValidTriggerActions", "Execute")
+
+
+def context_paths() -> list[str]:
+    paths = [f"/Script/Test_C.ItemContext:{f}" for f in CONTEXT_FUNCS]
+    for cls in CONTEXT_CLASSES:
+        paths.extend(f"{CONTEXTS_DIR}/{cls}.{cls}_C:{f}" for f in CONTEXT_FUNCS)
+    return paths
+
+
+def make_context_guard(path: str) -> Any:
+    is_execute = path.endswith(":Execute")
+
+    @hook(path, Type.PRE)
+    def guard(obj: UObject, args: WrappedStruct, _ret: Any, _func: BoundFunction) -> Any:
+        try:
+            if obj.Class.Name in ALLOWED_CONTEXTS or not is_secure_item(args.Item):
+                return None
+        except Exception:  # noqa: BLE001
+            return None
+        return Block if is_execute else (Block, False)
+
+    guard.__name__ = "guard_" + path.rsplit("/", 1)[-1].replace(".", "_").replace(":", "_")
+    return guard
+
+
+context_guards = [make_context_guard(path) for path in context_paths()]
+
 # endregion
 # region Tick
 
@@ -646,4 +692,4 @@ def on_disable() -> None:
 
 # endregion
 
-mod = build_mod(on_enable=on_enable, on_disable=on_disable, hooks=[on_inventory_widget_init, *guards])
+mod = build_mod(on_enable=on_enable, on_disable=on_disable, hooks=[on_inventory_widget_init, *guards, *context_guards])
