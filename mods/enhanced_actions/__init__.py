@@ -293,6 +293,8 @@ def tick(my_generation: int) -> None:
             frames_without_player[0] = 0
             if player.find_component() is not None:
                 player.apply(wanted_edits(player.is_tac_sprinting()))
+                if gear_cancel.value:
+                    check_stuck_swap()
             else:
                 frames_without_player[0] = 0
         else:
@@ -664,6 +666,75 @@ def finish_reversed_draw(equipment: UObject, phase: int) -> None:
     finish = find_finish_swap()
     if finish is not None:
         finish(addr, SWAP_RESULT_SUPERSEDED)
+
+
+# region Stuck swap watchdog
+
+# Changing your mind repeatedly right as an item leaves your hands can make the game miss the end
+# of the swap animation, leaving it waiting forever mid-swap with nothing in your hands (and every
+# further swap queued behind it). If it's mid-swap but no swap animation has been playing for a
+# moment, send it the event it missed.
+
+STUCK_AFTER = 0.4  # Seconds mid-swap with no animation playing
+
+
+@dataclass
+class SwapWatch:
+    anims: list[WeakPointer]
+    idle_since: float | None = None
+
+
+swap_watch: list[SwapWatch | None] = [None]
+
+
+def check_stuck_swap() -> None:
+    if reversal[0] is not None:
+        return
+    character = player_character()
+    equipment = getattr(character, "BP_EquipmentComponent", None) if character is not None else None
+    if equipment is None:
+        return
+    phase = int(equipment.GetSwapPhase())
+    if phase not in (SWAP_PHASE_HOLSTERING, SWAP_PHASE_DRAWING):
+        swap_watch[0] = None
+        return
+
+    watch = swap_watch[0]
+    if watch is None:
+        # Only look the anim instances up once per swap
+        watch = SwapWatch([WeakPointer(a) for a in anim_instances(character)])
+        swap_watch[0] = watch
+
+    for weak in watch.anims:
+        anim = weak()
+        if anim is None:
+            continue
+        montage = anim.GetCurrentActiveMontage()
+        if montage is not None and anim.Montage_IsPlaying(montage):
+            watch.idle_since = None
+            return
+
+    now = time.monotonic()
+    if watch.idle_since is None:
+        watch.idle_since = now
+        return
+    if now - watch.idle_since < STUCK_AFTER:
+        return
+
+    logging.dev_warning(f"[Enhanced Actions] Swap stuck in phase {phase} - nudging it on")
+    watch.idle_since = None
+    if phase == SWAP_PHASE_HOLSTERING:
+        equipment.OnHolsterMontageCompleted("None")
+    else:
+        equipment.OnDrawMontageEnded("None")
+
+
+def player_character() -> UObject | None:
+    comp = player.component() if player.component is not None else None
+    return comp.Outer if comp is not None else None
+
+
+# endregion
 
 
 # The holster finishing (or being interrupted) is what unequips the item, and the draw ending is
