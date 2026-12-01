@@ -466,9 +466,10 @@ def grid_layout(inv: UObject) -> tuple[bool, bool]:
                 if size is None or size.X == size.Y or len(el.ContainerSlots) != size.X * size.Y:
                     continue
                 slots = [(s.Index, s.Row, s.Column) for s in el.ContainerSlots]
-                cols_are_x = max(c for _, _, c in slots) + 1 == size.X
-                cols = size.X if cols_are_x else size.Y
-                rows = size.Y if cols_are_x else size.X
+                size_x, size_y = round(size.X), round(size.Y)
+                cols_are_x = max(c for _, _, c in slots) + 1 == size_x
+                cols = size_x if cols_are_x else size_y
+                rows = size_y if cols_are_x else size_x
                 row_major = all(i == r * cols + c for i, r, c in slots)
                 col_major = all(i == c * rows + r for i, r, c in slots)
                 layout = (cols_are_x, row_major or not col_major)
@@ -490,8 +491,9 @@ def regrid(inv: UObject, item: WrappedStruct, new_def: UObject, force: bool = Fa
     _, grid_mc = find_main_container(inv, item.ItemUID)
     new_grid = new_def.ItemContainers[0]
     cols_are_x, row_major = grid_layout(inv)
-    cols = new_grid.ContainerSize.X if cols_are_x else new_grid.ContainerSize.Y
-    rows = new_grid.ContainerSize.Y if cols_are_x else new_grid.ContainerSize.X
+    size_x, size_y = round(new_grid.ContainerSize.X), round(new_grid.ContainerSize.Y)
+    cols = size_x if cols_are_x else size_y
+    rows = size_y if cols_are_x else size_x
 
     def index_of(r: int, c: int) -> int:
         return r * cols + c if row_major else c * rows + r
@@ -796,6 +798,10 @@ def remove_ui() -> None:
 def on_inventory_widget_init(obj: UObject, _args: WrappedStruct, _ret: Any, _func: BoundFunction) -> None:
     try:
         check_inventory()
+    except Exception:  # noqa: BLE001
+        logging.error(f"{LOG} Inventory check failed")
+        traceback.print_exc()
+    try:
         inject_ui(obj)
     except Exception:  # noqa: BLE001
         logging.error(f"{LOG} Couldn't add the secure container to the inventory screen")
@@ -930,8 +936,11 @@ icon_hooks = [
 # region Upgrade station
 
 HIDEOUT_LEVEL = "/Game/Maps/Gameplay/LVL_HideoutNew.LVL_HideoutNEW:PersistentLevel"
+# Only in the hideout
+HIDEOUT_MARKER = HIDEOUT_LEVEL + ".BP_HideoutUnit_IntelCenter_C_2"
 # The workbench in the corner of the hideout, the one with the cardboard box and two PC towers
-WORKBENCH = HIDEOUT_LEVEL + ".StaticMeshActor_105"
+WORKBENCH_NAME = "StaticMeshActor_105"
+WORKBENCH_MESH = "sm_WorkBench_02_04"
 # Copied for the hold interaction's look and animation - a hold-to-boot-up terminal
 TERMINAL_OPTION = HIDEOUT_LEVEL + ".BP_Terminal_FANG_C_1.BP_TerminalInteraction.InteractionOption_0"
 INTERACTION_TARGET_PKG = "/Game/Blueprints/InteractionSystem/Framework/BP_InteractionTarget"
@@ -1074,7 +1083,7 @@ def update_station_text(note: str | None = None) -> None:
 
 
 def make_option(target: UObject) -> UObject | None:
-    template = find_object("InteractionOption", TERMINAL_OPTION)
+    template = find_hold_template()
     option = unrealsdk.construct_object("InteractionOption", target, "IRRSDK_UpgradeSecureContainer")
     option.InteractionType = 1  # Hold
     if template is not None:
@@ -1098,10 +1107,57 @@ def make_option(target: UObject) -> UObject | None:
     return option
 
 
+def find_workbench() -> UObject | None:
+    for actor in unrealsdk.find_all("StaticMeshActor", exact=False):
+        try:
+            if actor.Name != WORKBENCH_NAME:
+                continue
+            mesh = actor.StaticMeshComponent.StaticMesh
+            if mesh is not None and mesh.Name == WORKBENCH_MESH:
+                return actor
+        except Exception:  # noqa: BLE001
+            pass
+    for actor in unrealsdk.find_all("StaticMeshActor", exact=False):
+        try:
+            mesh = actor.StaticMeshComponent.StaticMesh
+            if mesh is not None and mesh.Name == WORKBENCH_MESH:
+                loc = actor.K2_GetActorLocation()
+                if abs(loc.X - 7072) < 50 and abs(loc.Y - 7190) < 50:
+                    return actor
+        except Exception:  # noqa: BLE001
+            pass
+    return None
+
+
+def find_hold_template() -> UObject | None:
+    """A hold interaction to copy the look and animation of (a hideout terminal's boot up)."""
+    template = find_object("InteractionOption", TERMINAL_OPTION)
+    if template is not None:
+        return template
+    for option in unrealsdk.find_all("InteractionOption", exact=False):
+        try:
+            if option.Name.startswith("Default__") or int(option.InteractionType) != 1:
+                continue
+            if option.HoldInteractionSetting.Action is not None:
+                return option
+        except Exception:  # noqa: BLE001
+            pass
+    return None
+
+
 def spawn_station() -> None:
     """Puts the upgrade station (a toolbox) on the hideout workbench."""
-    bench = find_object("StaticMeshActor", WORKBENCH)
+    now = time.monotonic()
+    if now < station.get("next_try", 0.0):
+        return
+    station["next_try"] = now + 5.0
+    if find_object("Object", HIDEOUT_MARKER) is None:
+        return
+    bench = find_workbench()
     if bench is None:
+        if not station.get("warned"):
+            station["warned"] = True
+            logging.error(f"{LOG} Couldn't find the hideout workbench for the upgrade station")
         return
     mesh = load(STATION_MESH, STATION_MESH_PKG, "StaticMesh")
     target_cls = load(INTERACTION_TARGET, INTERACTION_TARGET_PKG, "BlueprintGeneratedClass")
