@@ -387,6 +387,7 @@ class Reversal:
     # (anim instance, montage) pairs being played backwards
     montages: list[tuple[WeakPointer, WeakPointer]]
     deadline: float
+    slot: str
 
 
 reversal: list[Reversal | None] = [None]
@@ -396,30 +397,49 @@ def same(a: UObject | None, b: UObject | None) -> bool:
     return a is not None and b is not None and a._get_address() == b._get_address()
 
 
-def anim_instances(character: UObject) -> list[UObject]:
-    """All anim instances on the character and on anything attached to it (e.g. the weapon)."""
-    mesh_cls = unrealsdk.find_class("SkeletalMeshComponent")
-    actors = [character]
-    try:
-        attached = character.GetAttachedActors([], True, True)
+def attached_actors(character: UObject) -> list[UObject]:
+    """Actors attached to the character (e.g. the held weapon)."""
+    for call in (
+        lambda: character.GetAttachedActors(bResetArray=True, bRecursivelyIncludeAttachedActors=True),
+        lambda: character.GetAttachedActors([], True, True),
+    ):
+        try:
+            result = call()
+        except Exception:  # noqa: BLE001, S112
+            continue
         # Depending on how out params come back, this is the array or a tuple holding it
-        if isinstance(attached, tuple):
-            attached = next((a for a in attached if not isinstance(a, (bool, UObject))), [])
-        actors.extend(a for a in list(attached or []) if isinstance(a, UObject))
-    except Exception:  # noqa: BLE001
-        logging.dev_warning("[Enhanced Actions] Couldn't get attached actors")
-    out: list[UObject] = []
-    for actor in actors:
+        if isinstance(result, tuple):
+            result = next((r for r in result if not isinstance(r, (bool, UObject))), [])
+        try:
+            return [a for a in list(result or []) if isinstance(a, UObject)]
+        except TypeError:
+            continue
+    return []
+
+
+def anim_instances(character: UObject) -> list[UObject]:
+    """
+    Every anim instance on the character and anything attached to it, including linked anim
+    layers - the first person animations play on a linked layer, not the mesh's main instance.
+    """
+    mesh_cls = unrealsdk.find_class("SkeletalMeshComponent")
+    meshes: set[int] = set()
+    for actor in [character, *attached_actors(character)]:
         try:
             components = actor.K2_GetComponentsByClass(mesh_cls)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001, S112
             continue
         for comp in components or []:
-            if comp is None:
-                continue
-            anim = comp.GetAnimInstance()
-            if anim is not None:
-                out.append(anim)
+            if comp is not None:
+                meshes.add(comp._get_address())
+
+    out: list[UObject] = []
+    for anim in unrealsdk.find_all("AnimInstance", exact=False):
+        if anim.Name.startswith("Default__"):
+            continue
+        outer = anim.Outer
+        if outer is not None and outer._get_address() in meshes:
+            out.append(anim)
     return out
 
 
@@ -449,14 +469,20 @@ def on_ability_committed(obj: UObject, args: WrappedStruct, _ret: Any, _func: Bo
         if montage is not None and anim.Montage_IsPlaying(montage):
             anim.Montage_SetPlayRate(montage, -REVERSE_RATE)
             playing.append((WeakPointer(anim), WeakPointer(montage)))
+            logging.dev_warning(
+                f"[Enhanced Actions] Reversing {montage.Name} on {anim.Class.Name} at"
+                f" {anim.Montage_GetPosition(montage):.2f}s",
+            )
     if not playing:
         logging.dev_warning("[Enhanced Actions] No put-away animation found to reverse")
         return
-    logging.dev_warning(
-        f"[Enhanced Actions] Reversing {[w[1]().Name for w in playing if w[1]() is not None]}",
-    )
 
-    reversal[0] = Reversal(WeakPointer(equipment), playing, time.monotonic() + REVERSE_TIMEOUT)
+    reversal[0] = Reversal(
+        WeakPointer(equipment),
+        playing,
+        time.monotonic() + REVERSE_TIMEOUT,
+        str(ability.TagToTriggerAbility.TagName),
+    )
     run_on_game_thread(poll_reversal)
 
 
@@ -490,11 +516,19 @@ def poll_reversal() -> None:
             anim.Montage_Stop(BLEND_OUT, montage)
     try:
         phase = int(equipment.GetSwapPhase())
-        logging.dev_warning(f"[Enhanced Actions] Reverse done, swap phase {phase}")
-        if phase == SWAP_PHASE_HOLSTERING:
+        held = str(equipment.GetEquippedSlot().TagName)
+        logging.dev_warning(f"[Enhanced Actions] Reverse done, swap phase {phase}, holding {held}")
+        if phase != SWAP_PHASE_HOLSTERING:
+            return
+        if held == current.slot:
             finish = find_finish_swap()
             if finish is not None:
                 finish(equipment._get_address(), SWAP_RESULT_DRAWN)
+                return
+        # The item got put away regardless - hand back to the game's normal flow, which will finish
+        # the holster and draw what was asked for
+        reversal[0] = None
+        equipment.OnHolsterMontageCompleted("None")
     finally:
         reversal[0] = None
 
