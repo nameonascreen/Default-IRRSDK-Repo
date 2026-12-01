@@ -42,9 +42,17 @@ INVENTORY_COMPONENT = "/Script/Test_C.InventoryComponent"
 ITEM_DEF_NAME = "ID_IRRSDK_SecureContainer"
 SLOT_ENTRY_NAME = "U_IRRSDK_SecureContainer"
 CONTAINER_NAME = "SecureContainer"
-# Deliberately not registered gameplay tags: nothing in the game supports them, so the item can't
-# be put anywhere but its own slot, and nothing else can be put in the slot
-ITEM_TAG = "IRRSDK.Secure Container"
+# The item needs a registered gameplay tag, or the inventory won't accept it anywhere (including
+# its own slot). New tags can't be registered at runtime, so use the first of these that exists and
+# that no other item uses. The slot only accepts this tag; the move/drop guards below stop the item
+# from leaving it.
+ITEM_TAG_CANDIDATES = (
+    "Inventory.Items.Containers.Secure Container",
+    "Inventory.Equipment Slots.Secure Container",
+    "Inventory.Equipment Slots.Gadget",
+    "Inventory.Equipment Slots.Belt",
+)
+# The slot's own tag is only used to look the slot up, so it doesn't need to be registered
 SLOT_TAG = "IRRSDK.Equipment Slots.Secure Container"
 
 GRID_SIZE = (3, 3)  # Gamma
@@ -83,6 +91,22 @@ def make_tag(name: str) -> WrappedStruct:
     return unrealsdk.make_struct("/Script/GameplayTags.GameplayTag", TagName=name)
 
 
+def is_registered_tag(name: str) -> bool:
+    lib = unrealsdk.find_class("BlueprintGameplayTagLibrary").ClassDefaultObject
+    tag = make_tag(name)
+    # A non-exact match goes through the tag manager, which only knows registered tags
+    return bool(lib.MatchesTag(tag, tag, False))
+
+
+def item_tag() -> str:
+    tag = state.get("item_tag")
+    if tag is None:
+        tag = next((t for t in ITEM_TAG_CANDIDATES if is_registered_tag(t)), ITEM_TAG_CANDIDATES[-1])
+        state["item_tag"] = tag
+        logging.info(f"{LOG} Using item tag '{tag}'")
+    return tag
+
+
 def widget_lib() -> UObject:
     return unrealsdk.find_class("WidgetBlueprintLibrary").ClassDefaultObject
 
@@ -94,7 +118,7 @@ def same(a: UObject | None, b: UObject | None) -> bool:
 # endregion
 # region Definitions
 
-state: dict[str, Any] = {"item_def": None, "slot_settings": None}
+state: dict[str, Any] = {"item_def": None}
 
 
 def item_def() -> UObject | None:
@@ -113,14 +137,16 @@ def is_secure_item(item: WrappedStruct) -> bool:
 def ensure_item_def() -> UObject | None:
     """Creates the secure container item definition (once per game session)."""
     existing = item_def()
+    if existing is None:
+        try:
+            existing = unrealsdk.find_object("IRRItemDefinition", f"/Engine/Transient.{ITEM_DEF_NAME}")
+            state["item_def"] = WeakPointer(existing)
+        except ValueError:
+            pass
     if existing is not None:
+        # May be left over from an older version of this mod - keep its tag current
+        existing.ItemIdentifier.TagName = item_tag()
         return existing
-    try:
-        found = unrealsdk.find_object("IRRItemDefinition", f"/Engine/Transient.{ITEM_DEF_NAME}")
-        state["item_def"] = WeakPointer(found)
-        return found
-    except ValueError:
-        pass
 
     key_case = load(KEY_CASE, KEY_CASE_PKG, "IRRItemDefinition")
     item_case = load(ITEM_CASE, ITEM_CASE_PKG, "IRRItemDefinition")
@@ -130,7 +156,7 @@ def ensure_item_def() -> UObject | None:
     # Public | Standalone | MarkAsRootSet - level loads collect garbage without regard for
     # Standalone outside the editor, so it has to be rooted to survive
     d = unrealsdk.construct_object(key_case.Class, transient_package(), ITEM_DEF_NAME, 0x83, key_case)
-    d.ItemIdentifier.TagName = ITEM_TAG
+    d.ItemIdentifier.TagName = item_tag()
     d.ItemAppearance.Name = "Secure Container"
     d.ItemAppearance.Abbreviation = "Secure"
     d.ItemAppearance.Description = (
@@ -178,6 +204,13 @@ def ensure_slot_entry() -> int:
         return -1
     idx = slot_index(da)
     if idx >= 0:
+        # May be left over from an older version of this mod - keep what it accepts current
+        try:
+            supported = da.DefaultContainerList[idx].ContainerSettings.SupportedItems[0].SupportedItems
+            if [str(t.TagName) for t in supported.GameplayTags] != [item_tag()]:
+                supported.GameplayTags = [make_tag(item_tag())]
+        except Exception:  # noqa: BLE001
+            pass
         return idx
     d = ensure_item_def()
     if d is None:
@@ -203,7 +236,7 @@ def ensure_slot_entry() -> int:
         backpack.ContainerSettings,
     )
     supported = unrealsdk.construct_object("InventorySupportedItems", settings, "IRRSDK_SecureSlotSupported")
-    supported.SupportedItems.GameplayTags = [make_tag(ITEM_TAG)]
+    supported.SupportedItems.GameplayTags = [make_tag(item_tag())]
     settings.SupportedItems = [supported]
     entry.ContainerSettings = settings
 
@@ -360,6 +393,64 @@ def copy_props(src: UObject, dst: UObject, names: tuple[str, ...]) -> None:
             logging.dev_warning(f"{LOG} Couldn't copy {prop}")
 
 
+def slot_layout(slot: UObject) -> dict[str, Any]:
+    """Reads a panel slot's layout into plain values (the slot is destroyed when its child moves)."""
+    out: dict[str, Any] = {}
+    try:
+        p = slot.Padding
+        out["padding"] = (p.Left, p.Top, p.Right, p.Bottom)
+    except Exception:  # noqa: BLE001
+        pass
+    for prop in ("HorizontalAlignment", "VerticalAlignment"):
+        try:
+            out[prop] = int(getattr(slot, prop))
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        out["size"] = (int(slot.Size.SizeRule), slot.Size.Value)
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def apply_layout(slot: UObject, layout: dict[str, Any]) -> None:
+    with_suppress = lambda f: _try(f)  # noqa: E731
+    if "padding" in layout:
+        left, top, right, bottom = layout["padding"]
+        with_suppress(lambda: slot.SetPadding(
+            unrealsdk.make_struct("/Script/SlateCore.Margin", Left=left, Top=top, Right=right, Bottom=bottom),
+        ))
+    if "HorizontalAlignment" in layout:
+        with_suppress(lambda: slot.SetHorizontalAlignment(layout["HorizontalAlignment"]))
+    if "VerticalAlignment" in layout:
+        with_suppress(lambda: slot.SetVerticalAlignment(layout["VerticalAlignment"]))
+    if "size" in layout:
+        rule, value = layout["size"]
+        with_suppress(lambda: slot.SetSize(
+            unrealsdk.make_struct("/Script/UMG.SlateChildSize", SizeRule=rule, Value=value),
+        ))
+
+
+def _try(f: Any) -> None:
+    try:
+        f()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def insert_child(panel: UObject, index: int, child: UObject) -> UObject:
+    """Inserts a widget into a panel at an index (UMG only exposes adding at the end)."""
+    moved = []
+    while panel.GetChildrenCount() > index:
+        last = panel.GetChildAt(index)
+        moved.append((last, slot_layout(last.Slot)))
+        panel.RemoveChildAt(index)
+    new_slot = panel.AddChild(child)
+    for widget, layout in moved:
+        apply_layout(panel.AddChild(widget), layout)
+    return new_slot
+
+
 def copy_slot(src: UObject, dst: UObject) -> None:
     for prop, setter in (
         ("Padding", "SetPadding"),
@@ -402,7 +493,7 @@ def inject_ui(widget: UObject) -> None:
         holder = unrealsdk.construct_object("HorizontalBox", widget.WidgetTree, "IRRSDK_SecureContainer")
         holder_slot = section.AddChildToVerticalBox(holder)
         copy_slot(holder_src.Slot, holder_slot)
-        section_slot = middle_column.InsertChildAt(middle_column.GetChildIndex(backpack_box) + 1, section)
+        section_slot = insert_child(middle_column, middle_column.GetChildIndex(backpack_box) + 1, section)
         copy_slot(backpack_box.Slot, section_slot)
         try:
             header.SetText("Secure Container")
@@ -433,7 +524,7 @@ def inject_ui(widget: UObject) -> None:
         )
         slot_widget.Headline = SLOT_HEADLINE
         slot_widget.OverrideEquipToBox = holder
-        gear_slot = gear_column.InsertChildAt(gear_column.GetChildIndex(backpack_slot) + 1, slot_widget)
+        gear_slot = insert_child(gear_column, gear_column.GetChildIndex(backpack_slot) + 1, slot_widget)
         copy_slot(backpack_slot.Slot, gear_slot)
         logging.info(f"{LOG} Added the secure container to the inventory screen")
 
