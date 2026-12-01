@@ -20,7 +20,7 @@ import unrealsdk
 from keybinds.keybinds import run_on_game_thread
 from mods_base import BoolOption, build_mod, hook
 from unrealsdk import logging
-from unrealsdk.hooks import Type
+from unrealsdk.hooks import Block, Type
 from unrealsdk.unreal import BoundFunction, UObject, WeakPointer, WrappedStruct
 
 if TYPE_CHECKING:
@@ -94,8 +94,9 @@ gear_cancel = BoolOption(
     False,
     description=(
         "Switch to another item while one is still being pulled out, instead of having to wait for"
-        " it to finish. Changing your mind while putting an item away brings it straight back up"
-        " from where it was, instead of putting it away fully and drawing it again."
+        " it to finish. Switching back to the item you're putting away (before the next one starts"
+        " coming out) plays the put-away animation in reverse, instead of putting it away fully and"
+        " drawing it again."
     ),
 )
 
@@ -306,14 +307,89 @@ def tick(my_generation: int) -> None:
 # endregion
 # region Swap reversal
 
-# How fast to play out the rest of a holster that's being reversed. Playing it (rather than
-# jumping to the end) keeps all of its notifies firing, so the game's equip state stays right.
-FAST_FORWARD_RATE = 15.0
-PENDING_DRAW_TIMEOUT = 3.0
-SWAP_PHASE_HOLSTERING = 1
+# Changing your mind while putting an item away (before the next item starts coming out): the
+# game would finish putting it away and draw it again. Instead, play the put-away animation
+# backwards from where it is, and when it's back at the start, finish the swap as if the item had
+# just been drawn.
+#
+# The item stays equipped for the whole holster - it's only unequipped by the holster completed /
+# interrupted handlers - so those are blocked while reversing. The swap is then finished with the
+# equipment component's own (native, unexposed) "finish swap" routine, found by signature.
 
-# (slot tag, fraction of the draw to start from, deadline) for a reversal in progress
-pending_draw: list[tuple[str, float, float] | None] = [None]
+REVERSE_RATE = 1.0
+REVERSE_TIMEOUT = 5.0
+END_POSITION = 0.02  # Seconds from the start counted as "back at the start"
+BLEND_OUT = 0.1
+SWAP_PHASE_HOLSTERING = 1
+SWAP_RESULT_DRAWN = 0
+
+# void UEquipmentComponent::FinishSwap(EIRRSwapResult Result) - matched on its distinctive start
+# (reading the swap phase at +0x5F8 into r15, and the result into r14), which is 0x34 bytes in
+FINISH_SWAP_PATTERN = bytes.fromhex("440fb6b9f8050000440fb6f2")
+FINISH_SWAP_PATTERN_OFFSET = 0x34
+FINISH_SWAP_PROLOGUE = bytes.fromhex("488bc455488da808ffffff4881ecf0010000")
+FINISH_SWAP_EXPECTED_RVA = 0x6481E50
+
+_finish_swap: list[Any] = []  # [callable] once found, [None] if it couldn't be
+
+
+def find_finish_swap() -> Any:
+    """Finds the native finish swap function, returning a ctypes callable or None."""
+    if _finish_swap:
+        return _finish_swap[0]
+    import ctypes  # noqa: PLC0415
+
+    found = None
+    try:
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        kernel32.GetModuleHandleW.restype = ctypes.c_void_p
+        base = kernel32.GetModuleHandleW(None)
+
+        def matches(addr: int) -> bool:
+            return (
+                ctypes.string_at(addr, len(FINISH_SWAP_PROLOGUE)) == FINISH_SWAP_PROLOGUE
+                and ctypes.string_at(addr + FINISH_SWAP_PATTERN_OFFSET, len(FINISH_SWAP_PATTERN))
+                == FINISH_SWAP_PATTERN
+            )
+
+        # Fast path: where it is in the current game build
+        if matches(base + FINISH_SWAP_EXPECTED_RVA):
+            found = base + FINISH_SWAP_EXPECTED_RVA
+        else:
+            # Scan the image (e.g. after a game update moved it)
+            pe_offset = ctypes.c_uint32.from_address(base + 0x3C).value
+            size_of_image = ctypes.c_uint32.from_address(base + pe_offset + 0x50).value
+            image = ctypes.string_at(base, size_of_image)
+            idx = image.find(FINISH_SWAP_PATTERN)
+            while idx != -1:
+                candidate = base + idx - FINISH_SWAP_PATTERN_OFFSET
+                if matches(candidate):
+                    found = candidate
+                    break
+                idx = image.find(FINISH_SWAP_PATTERN, idx + 1)
+    except Exception:  # noqa: BLE001
+        import traceback  # noqa: PLC0415
+
+        traceback.print_exc()
+
+    if found is None:
+        logging.warning("[Enhanced Actions] Couldn't find the swap code - swap reversing disabled")
+        _finish_swap.append(None)
+        return None
+    func = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint8)(found)
+    _finish_swap.append(func)
+    return func
+
+
+@dataclass
+class Reversal:
+    equipment: WeakPointer
+    # (anim instance, montage) pairs being played backwards
+    montages: list[tuple[WeakPointer, WeakPointer]]
+    deadline: float
+
+
+reversal: list[Reversal | None] = [None]
 
 
 def same(a: UObject | None, b: UObject | None) -> bool:
@@ -354,26 +430,9 @@ def montage_list(montage_set: Any) -> list[UObject]:
     ]
 
 
-def montage_length(montage: UObject) -> float:
-    try:
-        return float(montage.GetPlayLength())
-    except Exception:  # noqa: BLE001
-        return float(getattr(montage, "SequenceLength", 0.0))
-
-
-def player_character() -> UObject | None:
-    comp = player.component() if player.component is not None else None
-    return comp.Outer if comp is not None else None
-
-
 @hook("/Script/Test_C.GameplayAbilityComponent:OnGameplayAbilityCommitted", Type.POST)
 def on_ability_committed(obj: UObject, args: WrappedStruct, _ret: Any, _func: BoundFunction) -> None:
-    """
-    Changing your mind while putting an item away: the game would finish putting it away and then
-    draw it again from scratch. Instead, finish the holster near-instantly and start the draw from
-    the mirrored point, so the item comes straight back up from where it was.
-    """
-    if not gear_cancel.value:
+    if not gear_cancel.value or reversal[0] is not None:
         return
     comp = player.component() if player.component is not None else None
     ability = args.GameplayAbility
@@ -383,53 +442,77 @@ def on_ability_committed(obj: UObject, args: WrappedStruct, _ret: Any, _func: Bo
     equipment = getattr(character, "BP_EquipmentComponent", None)
     if equipment is None or int(equipment.GetSwapPhase()) != SWAP_PHASE_HOLSTERING:
         return
-
-    # Only when going back to the item that's still in your hands
-    target = str(ability.TagToTriggerAbility.TagName)
-    if target != str(equipment.GetEquippedSlot().TagName):
+    # Only when going back to the item being put away (which is still equipped until it's done)
+    if str(ability.TagToTriggerAbility.TagName) != str(equipment.GetEquippedSlot().TagName):
         return
     swap = equipment.SwapMontage
-    if swap is None:
+    if swap is None or find_finish_swap() is None:
         return
+
     montages = montage_list(swap.PendingCharacterMontages)
-
-    fraction: float | None = None
-    for anim in anim_instances(character):
-        for montage in montages:
-            if not anim.Montage_IsPlaying(montage):
-                continue
-            length = montage_length(montage)
-            if fraction is None and length > 0:
-                fraction = min(max(float(anim.Montage_GetPosition(montage)) / length, 0.0), 1.0)
-            anim.Montage_SetPlayRate(montage, FAST_FORWARD_RATE)
-
-    if fraction is not None:
-        pending_draw[0] = (target, 1.0 - fraction, time.monotonic() + PENDING_DRAW_TIMEOUT)
-
-
-@hook("/Script/Test_C.MontageComponent:PlayCharacterMontage_MC", Type.POST)
-def on_play_character_montage(
-    obj: UObject,
-    args: WrappedStruct,
-    _ret: Any,
-    _func: BoundFunction,
-) -> None:
-    pending = pending_draw[0]
-    if pending is None:
-        return
-    character = player_character()
-    if character is None or not same(obj.Outer, character):
-        return
-    pending_draw[0] = None
-    _slot, start_fraction, deadline = pending
-    if time.monotonic() > deadline:
-        return
-
-    montages = montage_list(args.CharacterMontages)
+    playing: list[tuple[WeakPointer, WeakPointer]] = []
     for anim in anim_instances(character):
         for montage in montages:
             if anim.Montage_IsPlaying(montage):
-                anim.Montage_SetPosition(montage, montage_length(montage) * start_fraction)
+                anim.Montage_SetPlayRate(montage, -REVERSE_RATE)
+                playing.append((WeakPointer(anim), WeakPointer(montage)))
+    if not playing:
+        return
+
+    reversal[0] = Reversal(WeakPointer(equipment), playing, time.monotonic() + REVERSE_TIMEOUT)
+    run_on_game_thread(poll_reversal)
+
+
+def poll_reversal() -> None:
+    """Runs every frame while reversing, finishing the swap once the animation is back at the start."""
+    current = reversal[0]
+    if current is None:
+        return
+    equipment = current.equipment()
+    if equipment is None:
+        reversal[0] = None
+        return
+
+    still_going = False
+    for weak_anim, weak_montage in current.montages:
+        anim, montage = weak_anim(), weak_montage()
+        if anim is None or montage is None or not anim.Montage_IsPlaying(montage):
+            continue
+        if float(anim.Montage_GetPosition(montage)) > END_POSITION:
+            still_going = True
+
+    if still_going and time.monotonic() < current.deadline:
+        run_on_game_thread(poll_reversal)
+        return
+
+    # Back at the start: stop the animations (their interrupted events are still blocked), then
+    # finish the swap as if the item had just been drawn
+    for weak_anim, weak_montage in current.montages:
+        anim, montage = weak_anim(), weak_montage()
+        if anim is not None and montage is not None and anim.Montage_IsPlaying(montage):
+            anim.Montage_Stop(BLEND_OUT, montage)
+    try:
+        if int(equipment.GetSwapPhase()) == SWAP_PHASE_HOLSTERING:
+            finish = find_finish_swap()
+            if finish is not None:
+                finish(equipment._get_address(), SWAP_RESULT_DRAWN)
+    finally:
+        reversal[0] = None
+
+
+# The holster finishing (or being interrupted) is what unequips the item - not while reversing
+@hook("/Script/Test_C.EquipmentComponent:OnHolsterMontageCompleted", Type.PRE)
+@hook("/Script/Test_C.EquipmentComponent:OnHolsterMontageInterrupted", Type.PRE)
+def block_while_reversing(
+    obj: UObject,
+    _args: WrappedStruct,
+    _ret: Any,
+    _func: BoundFunction,
+) -> type[Block] | None:
+    current = reversal[0]
+    if current is not None and same(obj, current.equipment()):
+        return Block
+    return None
 
 
 # endregion
