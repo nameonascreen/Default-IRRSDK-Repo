@@ -703,7 +703,7 @@ def copy_slot(src: UObject, dst: UObject) -> None:
             pass
 
 
-def inject_ui(widget: UObject, rebuild: bool = False) -> None:
+def inject_ui(widget: UObject) -> None:
     """Adds the secure container slot and its grid section to the player inventory screen."""
     inv = widget.InventoryComponent
     idx = slot_index()
@@ -771,11 +771,6 @@ def inject_ui(widget: UObject, rebuild: bool = False) -> None:
     # The container never leaves its slot, so there's nothing to drag it to, and no right-click menu
     slot_widget.bAllowDragAndDrop = False
     slot_widget.bAllowContextMenu = False
-    if rebuild:
-        # Initializing adds a fresh grid - take the old one (a different size) out first
-        holder = slot_widget.OverrideEquipToBox
-        if holder is not None:
-            holder.ClearChildren()
     slot_widget.InitContainerElement(inv, None, uid, 0)
 
 
@@ -830,22 +825,24 @@ def on_inventory_widget_init(obj: UObject, _args: WrappedStruct, _ret: Any, _fun
 
 def refresh_ui() -> None:
     """
-    Has the game rebuild the inventory screen (after the container changed tier) - rebuilding just
-    our slot leaves the screen half updated. Our slot is added back as it's rebuilt.
+    Updates our slot on the inventory screen after the container changed tier.
+
+    Initializing the slot again picks up the new tier, and adds a grid for it next to the old one -
+    so take the old grid out afterwards. (Clearing it first, or rebuilding the whole screen, leaves
+    the slot empty.)
     """
-    inv = find_player_inventory()
-    if inv is not None:
-        try:
-            inv.ResetInventoryWidget()
-            logging.misc(f"{LOG} Rebuilt the inventory screen")
-            return
-        except Exception:  # noqa: BLE001
-            traceback.print_exc()
     for widget in unrealsdk.find_all(PLAYER_INV_WIDGET.split(".")[-1], exact=False):
         if widget.Name.startswith("Default__"):
             continue
         try:
-            inject_ui(widget, rebuild=True)
+            slot_widget = find_slot_widget(widget.BackpackSlot.GetParent())
+            holder = slot_widget.OverrideEquipToBox if slot_widget is not None else None
+            old = [holder.GetChildAt(i) for i in range(holder.GetChildrenCount())] if holder else []
+            inject_ui(widget)
+            if holder is not None and holder.GetChildrenCount() > len(old):
+                for child in old:
+                    if child is not None:
+                        child.RemoveFromParent()
         except Exception:  # noqa: BLE001
             traceback.print_exc()
 
