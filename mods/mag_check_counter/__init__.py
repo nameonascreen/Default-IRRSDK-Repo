@@ -5,9 +5,11 @@ The game's mag check only shows a rough fill bar. This adds a line underneath it
 count, e.g. "23 / 30".
 """
 
+import time
 from typing import Any
 
 import unrealsdk
+from keybinds.keybinds import run_on_game_thread
 from mods_base import BoolOption, SpinnerOption, build_mod, hook
 from unrealsdk import logging
 from unrealsdk.hooks import Type
@@ -118,13 +120,79 @@ def on_show_mag_capacity(
     if label is None:
         return
 
-    visibility = unrealsdk.find_enum(SLATE_VISIBILITY)
-    if not args.Trigger:
-        label.SetVisibility(visibility.Collapsed)
-        return
+    if args.Trigger:
+        label.SetText(format_count(args.MagCapacity, args.MaxMagCapacity))
+        label.SetVisibility(unrealsdk.find_enum(SLATE_VISIBILITY).HitTestInvisible)
 
-    label.SetText(format_count(args.MagCapacity, args.MaxMagCapacity))
-    label.SetVisibility(visibility.HitTestInvisible)
+    # The game fades the rest of the widget out after the check ends, rather than hiding it at once.
+    # Keep our label in step with the caliber text until it's gone.
+    start_following(obj)
+
+
+# Mag widget addresses currently being followed
+following: set[int] = set()
+FOLLOW_TIMEOUT = 30.0
+
+
+def effective_opacity(widget: UObject) -> float:
+    """How visible a widget actually is: its own and all its parents' opacity, 0 if hidden."""
+    opacity = 1.0
+    current: UObject | None = widget
+    while current is not None:
+        if not current.IsVisible():
+            return 0.0
+        opacity *= current.GetRenderOpacity()
+        current = current.GetParent()
+    return opacity
+
+
+def start_following(widget: UObject) -> None:
+    addr = widget._get_address()
+    if addr in following:
+        return
+    following.add(addr)
+    weak = WeakPointer(widget)
+    deadline = time.monotonic() + FOLLOW_TIMEOUT
+    # The caliber may still be fading in on the first frames - only stop once it's been seen and
+    # then disappears
+    seen_visible = [False]
+
+    def stop(label: UObject | None) -> None:
+        following.discard(addr)
+        if label is not None:
+            label.SetVisibility(unrealsdk.find_enum(SLATE_VISIBILITY).Collapsed)
+            label.SetRenderOpacity(1.0)
+
+    def step() -> None:
+        target = weak()
+        entry = labels.get(addr)
+        label = entry[1]() if entry is not None else None
+        if target is None or label is None or not mod.is_enabled:
+            following.discard(addr)
+            return
+        caliber = target.Caliber
+        try:
+            opacity = effective_opacity(caliber) if caliber is not None else 0.0
+        except Exception:  # noqa: BLE001
+            stop(label)
+            return
+
+        if opacity > 0.01:  # noqa: PLR2004
+            seen_visible[0] = True
+            label.SetRenderOpacity(caliber.GetRenderOpacity())
+            label.SetColorAndOpacity(caliber.ColorAndOpacity)
+        elif seen_visible[0]:
+            stop(label)
+            return
+        else:
+            label.SetRenderOpacity(0.0)
+
+        if time.monotonic() > deadline:
+            stop(label)
+            return
+        run_on_game_thread(step)
+
+    run_on_game_thread(step)
 
 
 def on_disable() -> None:
@@ -135,4 +203,4 @@ def on_disable() -> None:
             label.SetVisibility(visibility.Collapsed)
 
 
-build_mod(on_disable=on_disable)
+mod = build_mod(on_disable=on_disable)
