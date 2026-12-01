@@ -829,7 +829,18 @@ def on_inventory_widget_init(obj: UObject, _args: WrappedStruct, _ret: Any, _fun
 
 
 def refresh_ui() -> None:
-    """Rebuilds our slot on any open inventory screen (after the container changed tier)."""
+    """
+    Has the game rebuild the inventory screen (after the container changed tier) - rebuilding just
+    our slot leaves the screen half updated. Our slot is added back as it's rebuilt.
+    """
+    inv = find_player_inventory()
+    if inv is not None:
+        try:
+            inv.ResetInventoryWidget()
+            logging.misc(f"{LOG} Rebuilt the inventory screen")
+            return
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
     for widget in unrealsdk.find_all(PLAYER_INV_WIDGET.split(".")[-1], exact=False):
         if widget.Name.startswith("Default__"):
             continue
