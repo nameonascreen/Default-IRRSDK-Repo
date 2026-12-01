@@ -1410,7 +1410,7 @@ def spawn_station() -> None:
 
 def remove_dropped_containers() -> None:
     """
-    Removes secure containers lying around the level. One dropped before dropping was blocked is
+    Hides secure containers lying around the level. One dropped before dropping was blocked is
     saved with the hideout, and the game puts it back on every load, so this runs once per visit.
     """
     player_inv = find_player_inventory()
@@ -1426,8 +1426,17 @@ def remove_dropped_containers() -> None:
                 continue
             if "Snap" in owner.Class.Name or "Character" in owner.Class.Name:
                 continue
-            logging.info(f"{LOG} Removed a dropped secure container")
-            owner.K2_DestroyActor()
+            # Hidden rather than destroyed - destroying it breaks the inventory screen's slot for
+            # the equipped container for the rest of the session
+            owner.SetActorHiddenInGame(True)
+            owner.SetActorEnableCollision(False)
+            for target in unrealsdk.find_all("InteractionTarget", exact=False):
+                try:
+                    if same(target.GetOwner(), owner):
+                        target.ToggleInteractionTarget(False)
+                except Exception:  # noqa: BLE001
+                    pass
+            logging.info(f"{LOG} Hid a dropped secure container")
         except Exception:  # noqa: BLE001
             pass
 
