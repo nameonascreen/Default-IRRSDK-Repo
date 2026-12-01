@@ -1359,9 +1359,40 @@ def spawn_station() -> None:
     logging.info(f"{LOG} Added the upgrade station at ({x:.0f}, {y:.0f}, {z:.0f})")
 
 
+def remove_dropped_containers() -> None:
+    """
+    Removes secure containers lying around the level - ones dropped before they were protected
+    against it are saved with the hideout.
+    """
+    player_inv = find_player_inventory()
+    for comp in unrealsdk.find_all("InventoryComponent", exact=False):
+        try:
+            if comp.Name.startswith("Default__") or same(comp, player_inv):
+                continue
+            d = comp.PickUpContainerItem.ContainerItem.ItemDefinition
+            if tier_of_def(d) is None:
+                continue
+            owner = comp.GetOwner()
+            if owner is None or owner.GetAttachParentActor() is not None:
+                continue
+            if "Snap" in owner.Class.Name or "Character" in owner.Class.Name:
+                continue
+            logging.info(f"{LOG} Removed a dropped secure container")
+            owner.K2_DestroyActor()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def check_station() -> None:
     actor = weak_get(station["actor"])
     if actor is not None:
+        # Once per hideout visit
+        if not same(weak_get(station.get("cleaned_for")), actor):
+            station["cleaned_for"] = WeakPointer(actor)
+            try:
+                remove_dropped_containers()
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
         update_station_text()
         return
     station["actor"] = station["target"] = station["option"] = None
