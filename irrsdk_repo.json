@@ -6,12 +6,12 @@
     {
       "id": "enhanced_actions",
       "name": "Enhanced Actions",
-      "version": "1.0.1",
+      "version": "1.1",
       "author": "IRRSDK",
       "description": "Do more while moving: reload, swap gear and check your mag while sprinting, and cancel item draws.",
       "download": "dist/enhanced_actions.sdkmod",
-      "sha256": "07794111884f26f0df9fd5fb68063030fb5eb998f0fae7a069126f8a6434ab4e",
-      "size": 3995
+      "sha256": "35cd635babaf4f479b5a742a7cb71df0e17730a7978ed5161233e4604e67648e",
+      "size": 5434
     },
     {
       "id": "inventory_localization_fix",
