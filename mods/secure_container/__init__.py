@@ -528,7 +528,28 @@ def inject_ui(widget: UObject) -> None:
         copy_slot(backpack_slot.Slot, gear_slot)
         logging.info(f"{LOG} Added the secure container to the inventory screen")
 
+    match_slot_look(backpack_slot, slot_widget)
     slot_widget.InitContainerElement(inv, None, uid, 0)
+
+
+SLOT_BORDERS = ("EquipToBorder", "EquipToBackground_Topo", "EquipToBackground_Color", "DragEnterHighlight")
+
+
+def match_slot_look(src: UObject, dst: UObject) -> None:
+    """Makes our slot look like the backpack's (its borders are styled when it's constructed, which
+    happened before we copied the backpack's settings over)."""
+    _try(lambda: dst.PreConstruct(False))
+    for name in SLOT_BORDERS:
+        a = getattr(src, name, None)
+        b = getattr(dst, name, None)
+        if a is None or b is None:
+            continue
+        _try(lambda a=a, b=b: b.SetBrush(a.Background))
+        _try(lambda a=a, b=b: b.SetBrushColor(a.BrushColor))
+        _try(lambda a=a, b=b: b.SetContentColorAndOpacity(a.ContentColorAndOpacity))
+        _try(lambda a=a, b=b: b.SetPadding(a.Padding))
+        _try(lambda a=a, b=b: b.SetVisibility(a.GetVisibility()))
+        _try(lambda a=a, b=b: b.SetRenderOpacity(a.GetRenderOpacity()))
 
 
 def remove_ui() -> None:

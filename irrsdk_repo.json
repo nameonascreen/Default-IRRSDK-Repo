@@ -39,12 +39,12 @@
     {
       "id": "secure_container",
       "name": "Secure Container",
-      "version": "1.0.2",
+      "version": "1.0.3",
       "author": "IRRSDK",
       "description": "A Tarkov-style secure container: a gear slot below the backpack whose contents are kept when you die.",
       "download": "dist/secure_container.sdkmod",
-      "sha256": "5a04198eedf4cfd125ef4bbc67d59df8d88a81a6ad2c77ec20a64c7168957750",
-      "size": 6702
+      "sha256": "f2d79d717035b02a0a00c96e6994280321474ed6a114a9abe21c34b3331a2463",
+      "size": 6983
     }
   ]
 }
