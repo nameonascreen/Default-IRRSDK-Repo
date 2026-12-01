@@ -44,6 +44,8 @@ PLAYER_CONTAINERS_PKG = "/Game/Blueprints/InventorySystem/Objects/DefaultContain
 PLAYER_CONTAINERS = PLAYER_CONTAINERS_PKG + ".DA_PlayerContainerSettings"
 KEY_CASE_PKG = "/Game/Blueprints/InventorySystem/Items/Containers/Key_Intel_Case/ID_Key_Intel_Case"
 KEY_CASE = KEY_CASE_PKG + ".ID_Key_Intel_Case"
+KEY_CASE_ICON_PKG = "/Game/Blueprints/InventorySystem/Items/Containers/Key_Intel_Case/Material/T_Key_Intel_Case_Icon"
+KEY_CASE_ICON = KEY_CASE_ICON_PKG + ".T_Key_Intel_Case_Icon"
 ITEM_CASE_PKG = "/Game/Blueprints/InventorySystem/Items/Containers/Item_Case/ID_Item_Case"
 ITEM_CASE = ITEM_CASE_PKG + ".ID_Item_Case"
 PLAYER_INV_WIDGET = "/Game/Blueprints/InventorySystem/Widgets/W_PlayerInventory.W_PlayerInventory_C"
@@ -1038,21 +1040,24 @@ def reapply_icons() -> None:
 
 
 def update_def_icons() -> None:
-    """Points each tier's item definition at its icon, which is where item widgets get it from."""
+    """
+    Keeps each tier's definition pointing at the Key & Intel Case's icon. Item widgets show a
+    loading spinner until the definition's icon finishes loading, which only works for real game
+    assets - our icons are swapped in afterwards (see apply_icon).
+    """
+    if state.get("def_icons_ok"):
+        return
+    original = load(KEY_CASE_ICON, KEY_CASE_ICON_PKG, "Texture2D")
+    if original is None:
+        return
     for tier in range(len(TIERS)):
         d = weak_get(state["tier_defs"][tier])
         if d is None:
-            continue
-        tex = icon_texture(tier, d)
-        if tex is None:
-            continue
+            return
         snap = d.ItemAppearance.SnapSettings
-        try:
-            current = snap.ItemIcon
-        except Exception:  # noqa: BLE001
-            current = None
-        if not same(current, tex):
-            snap.ItemIcon = tex
+        if not same(snap.ItemIcon, original):
+            snap.ItemIcon = original
+    state["def_icons_ok"] = True
 
 
 def make_icon_hook(path: str) -> Any:
