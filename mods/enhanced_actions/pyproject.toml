@@ -1,0 +1,10 @@
+[project]
+name = "enhanced_actions"
+version = "1.0"
+description = "Do more while moving: reload, swap gear and check your mag while sprinting, and cancel item draws."
+authors = [{ name = "IRRSDK" }]
+requires-python = ">=3.13"
+
+[tool.sdkmod]
+name = "Enhanced Actions"
+supported_games = ["IRR"]
