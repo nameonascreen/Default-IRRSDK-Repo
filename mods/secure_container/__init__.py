@@ -701,7 +701,7 @@ def copy_slot(src: UObject, dst: UObject) -> None:
             pass
 
 
-def inject_ui(widget: UObject) -> None:
+def inject_ui(widget: UObject, rebuild: bool = False) -> None:
     """Adds the secure container slot and its grid section to the player inventory screen."""
     inv = widget.InventoryComponent
     idx = slot_index()
@@ -769,6 +769,11 @@ def inject_ui(widget: UObject) -> None:
     # The container never leaves its slot, so there's nothing to drag it to, and no right-click menu
     slot_widget.bAllowDragAndDrop = False
     slot_widget.bAllowContextMenu = False
+    if rebuild:
+        # Initializing adds a fresh grid - take the old one (a different size) out first
+        holder = slot_widget.OverrideEquipToBox
+        if holder is not None:
+            holder.ClearChildren()
     slot_widget.InitContainerElement(inv, None, uid, 0)
 
 
@@ -827,7 +832,7 @@ def refresh_ui() -> None:
         if widget.Name.startswith("Default__"):
             continue
         try:
-            inject_ui(widget)
+            inject_ui(widget, rebuild=True)
         except Exception:  # noqa: BLE001
             traceback.print_exc()
 
