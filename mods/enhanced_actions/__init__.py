@@ -402,11 +402,12 @@ def anim_instances(character: UObject) -> list[UObject]:
     actors = [character]
     try:
         attached = character.GetAttachedActors([], True, True)
+        # Depending on how out params come back, this is the array or a tuple holding it
         if isinstance(attached, tuple):
-            attached = next((a for a in attached if isinstance(a, list)), [])
-        actors.extend(a for a in (attached or []) if a is not None)
+            attached = next((a for a in attached if not isinstance(a, (bool, UObject))), [])
+        actors.extend(a for a in list(attached or []) if isinstance(a, UObject))
     except Exception:  # noqa: BLE001
-        pass
+        logging.dev_warning("[Enhanced Actions] Couldn't get attached actors")
     out: list[UObject] = []
     for actor in actors:
         try:
@@ -420,14 +421,6 @@ def anim_instances(character: UObject) -> list[UObject]:
             if anim is not None:
                 out.append(anim)
     return out
-
-
-def montage_list(montage_set: Any) -> list[UObject]:
-    return [
-        m
-        for m in (montage_set.FP_Animation, montage_set.TP_Animation, montage_set.Weapon_Animation)
-        if m is not None
-    ]
 
 
 @hook("/Script/Test_C.GameplayAbilityComponent:OnGameplayAbilityCommitted", Type.POST)
@@ -445,19 +438,23 @@ def on_ability_committed(obj: UObject, args: WrappedStruct, _ret: Any, _func: Bo
     # Only when going back to the item being put away (which is still equipped until it's done)
     if str(ability.TagToTriggerAbility.TagName) != str(equipment.GetEquippedSlot().TagName):
         return
-    swap = equipment.SwapMontage
-    if swap is None or find_finish_swap() is None:
+    if find_finish_swap() is None:
         return
 
-    montages = montage_list(swap.PendingCharacterMontages)
+    # Whatever's playing on the character (and the weapon) right now is the put-away animation.
+    # (The swap's "pending" montage set is cleared once they start, so it can't be used.)
     playing: list[tuple[WeakPointer, WeakPointer]] = []
     for anim in anim_instances(character):
-        for montage in montages:
-            if anim.Montage_IsPlaying(montage):
-                anim.Montage_SetPlayRate(montage, -REVERSE_RATE)
-                playing.append((WeakPointer(anim), WeakPointer(montage)))
+        montage = anim.GetCurrentActiveMontage()
+        if montage is not None and anim.Montage_IsPlaying(montage):
+            anim.Montage_SetPlayRate(montage, -REVERSE_RATE)
+            playing.append((WeakPointer(anim), WeakPointer(montage)))
     if not playing:
+        logging.dev_warning("[Enhanced Actions] No put-away animation found to reverse")
         return
+    logging.dev_warning(
+        f"[Enhanced Actions] Reversing {[w[1]().Name for w in playing if w[1]() is not None]}",
+    )
 
     reversal[0] = Reversal(WeakPointer(equipment), playing, time.monotonic() + REVERSE_TIMEOUT)
     run_on_game_thread(poll_reversal)
@@ -492,7 +489,9 @@ def poll_reversal() -> None:
         if anim is not None and montage is not None and anim.Montage_IsPlaying(montage):
             anim.Montage_Stop(BLEND_OUT, montage)
     try:
-        if int(equipment.GetSwapPhase()) == SWAP_PHASE_HOLSTERING:
+        phase = int(equipment.GetSwapPhase())
+        logging.dev_warning(f"[Enhanced Actions] Reverse done, swap phase {phase}")
+        if phase == SWAP_PHASE_HOLSTERING:
             finish = find_finish_swap()
             if finish is not None:
                 finish(equipment._get_address(), SWAP_RESULT_DRAWN)
