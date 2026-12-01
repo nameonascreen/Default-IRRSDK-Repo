@@ -94,9 +94,9 @@ gear_cancel = BoolOption(
     False,
     description=(
         "Switch to another item while one is still being pulled out, instead of having to wait for"
-        " it to finish. Switching back to the item you're putting away (before the next one starts"
-        " coming out) plays the put-away animation in reverse, instead of putting it away fully and"
-        " drawing it again."
+        " it to finish - the item that was coming out reverses back away. Switching back to the"
+        " item you're putting away (before the next one starts coming out) plays the put-away"
+        " animation in reverse, instead of putting it away fully and drawing it again."
     ),
 )
 
@@ -321,7 +321,16 @@ REVERSE_TIMEOUT = 5.0
 END_POSITION = 0.02  # Seconds from the start counted as "back at the start"
 BLEND_OUT = 0.1
 SWAP_PHASE_HOLSTERING = 1
+SWAP_PHASE_DRAWING = 2
 SWAP_RESULT_DRAWN = 0
+SWAP_RESULT_SUPERSEDED = 2
+
+# UEquipmentComponent internals (not reflected), from the swap code in this game build. Swap
+# requests are {int32 RequestID; FGameplayTag Slot; bool bHolsterOnly; bool bSkipHolsterAnimation;
+# bool; ...}. The current one is at 0x5B8; one made while drawing is queued at 0x5D8, and started
+# when the swap finishes.
+QUEUED_REQUEST = 0x5D8
+REQUEST_SKIP_HOLSTER = 0xD
 
 # void UEquipmentComponent::FinishSwap(EIRRSwapResult Result) - matched on its distinctive start
 # (reading the swap phase at +0x5F8 into r15, and the result into r14), which is 0x34 bytes in
@@ -388,6 +397,8 @@ class Reversal:
     montages: list[tuple[WeakPointer, WeakPointer]]
     deadline: float
     slot: str
+    # True if reversing a draw (the item goes back away), False if reversing a holster
+    is_draw: bool = False
 
 
 reversal: list[Reversal | None] = [None]
@@ -453,16 +464,28 @@ def on_ability_committed(obj: UObject, args: WrappedStruct, _ret: Any, _func: Bo
         return
     character = comp.Outer
     equipment = getattr(character, "BP_EquipmentComponent", None)
-    if equipment is None or int(equipment.GetSwapPhase()) != SWAP_PHASE_HOLSTERING:
+    if equipment is None:
         return
-    # Only when going back to the item being put away (which is still equipped until it's done)
-    if str(ability.TagToTriggerAbility.TagName) != str(equipment.GetEquippedSlot().TagName):
+    phase = int(equipment.GetSwapPhase())
+    target = str(ability.TagToTriggerAbility.TagName)
+    held = str(equipment.GetEquippedSlot().TagName)
+    if phase == SWAP_PHASE_HOLSTERING:
+        # Going back to the item being put away (which is still equipped until it's done)
+        if target != held:
+            return
+        is_draw = False
+    elif phase == SWAP_PHASE_DRAWING:
+        # Switching to something else while an item is still coming out
+        if target == held:
+            return
+        is_draw = True
+    else:
         return
     if find_finish_swap() is None:
         return
 
-    # Whatever's playing on the character (and the weapon) right now is the put-away animation.
-    # (The swap's "pending" montage set is cleared once they start, so it can't be used.)
+    # Whatever's playing on the character (and the weapon) right now is the put-away / draw
+    # animation. (The swap's "pending" montage set is cleared once they start, so it can't be used.)
     playing: list[tuple[WeakPointer, WeakPointer]] = []
     for anim in anim_instances(character):
         montage = anim.GetCurrentActiveMontage()
@@ -474,14 +497,15 @@ def on_ability_committed(obj: UObject, args: WrappedStruct, _ret: Any, _func: Bo
                 f" {anim.Montage_GetPosition(montage):.2f}s",
             )
     if not playing:
-        logging.dev_warning("[Enhanced Actions] No put-away animation found to reverse")
+        logging.dev_warning("[Enhanced Actions] No animation found to reverse")
         return
 
     reversal[0] = Reversal(
         WeakPointer(equipment),
         playing,
         time.monotonic() + REVERSE_TIMEOUT,
-        str(ability.TagToTriggerAbility.TagName),
+        held if is_draw else target,
+        is_draw,
     )
     run_on_game_thread(poll_reversal)
 
@@ -518,6 +542,9 @@ def poll_reversal() -> None:
         phase = int(equipment.GetSwapPhase())
         held = str(equipment.GetEquippedSlot().TagName)
         logging.dev_warning(f"[Enhanced Actions] Reverse done, swap phase {phase}, holding {held}")
+        if current.is_draw:
+            finish_reversed_draw(equipment, phase)
+            return
         if phase != SWAP_PHASE_HOLSTERING:
             return
         if held == current.slot:
@@ -533,9 +560,32 @@ def poll_reversal() -> None:
         reversal[0] = None
 
 
-# The holster finishing (or being interrupted) is what unequips the item - not while reversing
+def finish_reversed_draw(equipment: UObject, phase: int) -> None:
+    """
+    The item that was coming out is back where it started. End its swap, and start the queued
+    swap to what was asked for - without a put-away animation, since the item already looks away.
+    """
+    import ctypes  # noqa: PLC0415
+
+    if phase != SWAP_PHASE_DRAWING:
+        return
+    addr = equipment._get_address()
+    queued_id = ctypes.c_int32.from_address(addr + QUEUED_REQUEST).value
+    if queued_id == 0:
+        # Nothing queued (shouldn't happen) - let the draw play out normally again
+        logging.dev_warning("[Enhanced Actions] No queued swap after reversing a draw")
+        return
+    ctypes.c_uint8.from_address(addr + QUEUED_REQUEST + REQUEST_SKIP_HOLSTER).value = 1
+    finish = find_finish_swap()
+    if finish is not None:
+        finish(addr, SWAP_RESULT_SUPERSEDED)
+
+
+# The holster finishing (or being interrupted) is what unequips the item, and the draw ending is
+# what finishes a draw - not while reversing either
 @hook("/Script/Test_C.EquipmentComponent:OnHolsterMontageCompleted", Type.PRE)
 @hook("/Script/Test_C.EquipmentComponent:OnHolsterMontageInterrupted", Type.PRE)
+@hook("/Script/Test_C.EquipmentComponent:OnDrawMontageEnded", Type.PRE)
 def block_while_reversing(
     obj: UObject,
     _args: WrappedStruct,
