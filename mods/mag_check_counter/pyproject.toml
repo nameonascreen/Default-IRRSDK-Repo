@@ -1,6 +1,6 @@
 [project]
 name = "mag_check_counter"
-version = "1.2"
+version = "1.2.1"
 description = "Shows the exact number of rounds left when you check a magazine."
 authors = [{ name = "IRRSDK" }]
 requires-python = ">=3.13"

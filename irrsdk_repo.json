@@ -29,12 +29,12 @@
     {
       "id": "mag_check_counter",
       "name": "Mag Check Counter",
-      "version": "1.2",
+      "version": "1.2.1",
       "author": "IRRSDK",
       "description": "Shows the exact number of rounds left when you check a magazine.",
       "download": "dist/mag_check_counter.sdkmod",
-      "sha256": "5b465c35d5a88939898e2efa06608c39188c43d5cc0002b64ec0572000ce143b",
-      "size": 3035
+      "sha256": "5d87785e295662260c6b8924a3a234bb57106f914cd2271d979f932861db2ff6",
+      "size": 3023
     }
   ]
 }
