@@ -354,6 +354,7 @@ class StatusLabel:
     def __init__(self, label: UObject, slot: UObject, bars: UObject, anchor: UObject) -> None:
         self.label = WeakPointer(label)
         self.slot = WeakPointer(slot)
+        self.parent = WeakPointer(label.GetParent())
         self.bars = WeakPointer(bars)
         # The health bar's size box - the text goes just above it
         self.anchor = WeakPointer(anchor)
@@ -466,7 +467,7 @@ def health_opacity(entry: StatusLabel) -> float:
 
 
 def update_status(now: float, dt: float) -> None:
-    entries = [e for e in status["labels"] if weak_get(e.label) is not None]
+    entries = [e for e in status["labels"] if weak_get(e.label) is not None and weak_get(e.parent) is not None]
     if not show_status.value:
         if entries:
             remove_status()
@@ -532,11 +533,16 @@ def update_status(now: float, dt: float) -> None:
 def remove_status() -> None:
     for entry in status["labels"]:
         label = weak_get(entry.label)
-        if label is not None:
-            try:
+        if label is None:
+            continue
+        try:
+            if weak_get(entry.parent) is not None and weak_get(entry.slot) is not None:
                 label.RemoveFromParent()
-            except Exception:  # noqa: BLE001
-                pass
+            else:
+                # The HUD it was on is gone - removing it would touch freed memory
+                label.Slot = None
+        except Exception:  # noqa: BLE001
+            pass
     status["labels"] = []
     status["shown"] = None
 
