@@ -9,6 +9,7 @@ one click.
 | Enhanced Actions | Do more while moving: reload, swap gear and check your mag while sprinting, and cancel item draws. |
 | Inventory Localization Fix | Fixes the inconsistent capitalization of the gear slot titles. |
 | Secure Container | A Tarkov-style secure container: a gear slot below the backpack whose contents are kept when you die. Five tiers (Field, Recon, Titanium, Monarch, Sovereign), upgraded with cash at a toolbox on the hideout workbench. |
+| Detection Markers | Shows an eye over enemies that are noticing you. It fills amber as they notice you and turns red once they've spotted you. |
 | Mag Check Counter | Shows the exact number of rounds left when you check a magazine. |
 
 ## Making your own repo

@@ -1,0 +1,370 @@
+"""
+Detection Markers - shows an eye over enemies that are noticing you, filling up as they do.
+
+Each enemy's target tracker keeps perception data for everything it knows about, including a gain
+value that climbs while it's gaining sight of you. At about 0.5 the enemy has spotted you. The
+marker fills amber while the enemy is noticing you, and turns red once it has spotted you. It
+fades out as the enemy loses track of you.
+
+How it works:
+- The enemy list is refreshed every couple of seconds; each enemy's perception of you is read every
+  frame.
+- Markers are the game's own interaction marker widget (the one with the hold progress circle),
+  shown in screen space by a widget component added to the enemy, with an eye icon shipped with the
+  mod.
+"""
+
+from __future__ import annotations
+
+import tempfile
+import time
+import traceback
+from importlib import resources
+from pathlib import Path
+from typing import Any
+
+import unrealsdk
+from keybinds.keybinds import run_on_game_thread
+from mods_base import BoolOption, SliderOption, build_mod
+from unrealsdk import logging
+from unrealsdk.unreal import UObject, WeakPointer
+
+LOG = "[Detection Markers]"
+
+TRACKER_CLASS = "IRRAITargetTracker"
+MARKER_PKG = "/Game/Blueprints/InteractionSystem/Widgets/W_InteractionTargetMarker"
+MARKER_CLASS = MARKER_PKG + ".W_InteractionTargetMarker_C"
+
+# The gain at which an enemy has spotted you (it then sits at about 0.75 while you're in view)
+SPOTTED_GAIN = 0.5
+# Below this, the enemy isn't noticing you
+MIN_GAIN = 0.01
+# How high above the enemy's capsule centre the marker sits
+MARKER_HEIGHT = 115.0
+MARKER_SIZE = 40.0
+MAX_TRACKED = 24
+ENEMY_REFRESH = 2.0
+CONTROLLER_RESCAN = 15.0
+
+NOTICING_COLOR = (1.0, 0.72, 0.15, 1.0)
+SPOTTED_COLOR = (0.95, 0.15, 0.1, 1.0)
+
+ICON_DIR = Path(tempfile.gettempdir()) / "IRRSDK" / "detection_markers"
+
+max_distance = SliderOption(
+    "Max Distance",
+    150,
+    25,
+    400,
+    25,
+    is_integer=True,
+    description="Enemies further away than this (in metres) don't get a marker.",
+)
+show_spotted = BoolOption(
+    "Show When Spotted",
+    True,
+    description="Keep showing a red marker once an enemy has fully spotted you.",
+)
+
+
+class Enemy:
+    def __init__(self, pawn: UObject, tracker: UObject) -> None:
+        self.pawn = WeakPointer(pawn)
+        self.tracker = WeakPointer(tracker)
+        self.comp: WeakPointer | None = None
+        self.widget: WeakPointer | None = None
+        self.shown = False
+        self.last: tuple[float, bool] | None = None
+
+
+state: dict[str, Any] = {
+    "player": None,
+    "enemies": {},
+    "next_refresh": 0.0,
+    "eye": None,
+}
+alive = [0]
+
+
+# region Helpers
+
+
+def weak_get(weak: WeakPointer | None) -> UObject | None:
+    return weak() if weak is not None else None
+
+
+def color(rgba: tuple[float, float, float, float]) -> Any:
+    return unrealsdk.make_struct("LinearColor", R=rgba[0], G=rgba[1], B=rgba[2], A=rgba[3])
+
+
+def load_class(path: str, pkg: str) -> UObject | None:
+    try:
+        return unrealsdk.find_object("Class", path)
+    except ValueError:
+        pass
+    try:
+        unrealsdk.load_package(pkg)
+        return unrealsdk.find_object("Class", path)
+    except Exception:  # noqa: BLE001
+        logging.error(f"{LOG} Couldn't load {path}")
+        return None
+
+
+def find_player() -> UObject | None:
+    player = weak_get(state["player"])
+    if player is not None:
+        return player
+    for pc in unrealsdk.find_all("PlayerController", exact=False):
+        if pc.Name.startswith("Default__"):
+            continue
+        try:
+            if pc.IsLocalController() and pc.Pawn is not None:
+                state["player"] = WeakPointer(pc.Pawn)
+                return pc.Pawn
+        except Exception:  # noqa: BLE001
+            pass
+    return None
+
+
+def eye_texture(world_context: UObject) -> UObject | None:
+    """The eye icon, imported from the PNG shipped with the mod. Re-imported if it gets collected."""
+    tex = weak_get(state["eye"])
+    if tex is not None:
+        return tex
+    path = ICON_DIR / "eye.png"
+    try:
+        data = resources.files(__package__).joinpath("icons", "eye.png").read_bytes()
+        if not path.exists() or path.read_bytes() != data:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        lib = unrealsdk.find_class("KismetRenderingLibrary").ClassDefaultObject
+        tex = lib.ImportFileAsTexture2D(world_context, str(path))
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
+        tex = None
+    if tex is not None:
+        state["eye"] = WeakPointer(tex)
+    return tex
+
+
+def distance_m(a: UObject, b: UObject) -> float:
+    la, lb = a.K2_GetActorLocation(), b.K2_GetActorLocation()
+    return ((la.X - lb.X) ** 2 + (la.Y - lb.Y) ** 2 + (la.Z - lb.Z) ** 2) ** 0.5 / 100
+
+
+# endregion
+# region Markers
+
+
+def make_marker(enemy: Enemy, pawn: UObject) -> bool:
+    marker_cls = load_class(MARKER_CLASS, MARKER_PKG)
+    if marker_cls is None:
+        return False
+    player = find_player()
+    pc = player.Controller if player is not None else None
+
+    transform = unrealsdk.make_struct(
+        "Transform",
+        Rotation=unrealsdk.make_struct("Quat", X=0.0, Y=0.0, Z=0.0, W=1.0),
+        Translation=unrealsdk.make_struct("Vector", X=0.0, Y=0.0, Z=MARKER_HEIGHT),
+        Scale3D=unrealsdk.make_struct("Vector", X=1.0, Y=1.0, Z=1.0),
+    )
+    comp = pawn.AddComponentByClass(unrealsdk.find_class("WidgetComponent"), False, transform, True)
+    if isinstance(comp, tuple):
+        comp = comp[0]
+    if comp is None:
+        return False
+    comp.SetWidgetSpace(1)  # Screen
+    comp.SetDrawSize(unrealsdk.make_struct("Vector2D", X=MARKER_SIZE, Y=MARKER_SIZE))
+    comp.SetCollisionEnabled(0)
+    pawn.FinishAddComponent(comp, False, transform)
+
+    lib = unrealsdk.find_class("WidgetBlueprintLibrary").ClassDefaultObject
+    widget = lib.Create(pawn, marker_cls, pc)
+    if widget is None:
+        comp.K2_DestroyComponent(comp)
+        return False
+    comp.SetWidget(widget)
+
+    eye = eye_texture(widget)
+    if eye is not None and widget.Icon is not None:
+        widget.Icon.SetBrushFromTexture(eye, False)
+
+    enemy.comp = WeakPointer(comp)
+    enemy.widget = WeakPointer(widget)
+    enemy.shown = True
+    enemy.last = None
+    return True
+
+
+def set_marker(enemy: Enemy, fill: float, spotted: bool) -> None:
+    widget = weak_get(enemy.widget)
+    comp = weak_get(enemy.comp)
+    if widget is None or comp is None:
+        return
+    key = (round(fill, 2), spotted)
+    if not enemy.shown:
+        comp.SetVisibility(True, False)
+        enemy.shown = True
+    if enemy.last == key:
+        return
+    enemy.last = key
+    tint = color(SPOTTED_COLOR if spotted else NOTICING_COLOR)
+    try:
+        widget.UpdateTargetMarkerProgress(fill)
+        for part in (widget.ProgressCircle, widget.Icon):
+            if part is not None:
+                part.SetColorAndOpacity(tint)
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
+
+
+def hide_marker(enemy: Enemy) -> None:
+    comp = weak_get(enemy.comp)
+    if comp is not None and enemy.shown:
+        comp.SetVisibility(False, False)
+    enemy.shown = False
+    enemy.last = None
+
+
+def destroy_marker(enemy: Enemy) -> None:
+    comp = weak_get(enemy.comp)
+    if comp is not None:
+        try:
+            comp.K2_DestroyComponent(comp)
+        except Exception:  # noqa: BLE001
+            pass
+    enemy.comp = enemy.widget = None
+
+
+# endregion
+# region Updating
+
+
+def refresh_enemies(player: UObject) -> None:
+    """Finds the enemies near enough to matter. Searching every object is slow - done rarely."""
+    tracker_cls = unrealsdk.find_class(TRACKER_CLASS)
+    now = time.monotonic()
+    controllers = [c for c in (w() for w in state.get("controllers", [])) if c is not None]
+    if now >= state.get("next_scan", 0.0) or not controllers:
+        # The full search - new enemies spawn in over time, so redo it now and then
+        state["next_scan"] = now + CONTROLLER_RESCAN
+        controllers = [
+            c for c in unrealsdk.find_all("AIController", exact=False) if not c.Name.startswith("Default__")
+        ]
+        state["controllers"] = [WeakPointer(c) for c in controllers]
+    found: list[tuple[float, UObject, UObject]] = []
+    limit = max_distance.value * 1.5
+    for ctrl in controllers:
+        pawn = ctrl.Pawn
+        if pawn is None:
+            continue
+        try:
+            d = distance_m(pawn, player)
+        except Exception:  # noqa: BLE001
+            continue
+        if d > limit:
+            continue
+        trackers = list(pawn.K2_GetComponentsByClass(tracker_cls))
+        if not trackers:
+            trackers = list(ctrl.K2_GetComponentsByClass(tracker_cls))
+        if trackers:
+            found.append((d, pawn, trackers[0]))
+    found.sort(key=lambda t: t[0])
+
+    enemies: dict[str, Enemy] = state["enemies"]
+    keep = set()
+    for _, pawn, tracker in found[:MAX_TRACKED]:
+        key = pawn._path_name()
+        keep.add(key)
+        if key not in enemies:
+            enemies[key] = Enemy(pawn, tracker)
+    for key in list(enemies):
+        if key not in keep:
+            enemy = enemies.pop(key)
+            destroy_marker(enemy)
+
+
+def update_enemy(enemy: Enemy, player: UObject) -> None:
+    pawn = weak_get(enemy.pawn)
+    tracker = weak_get(enemy.tracker)
+    if pawn is None or tracker is None or pawn.Controller is None:
+        # Gone, or dead (the AI controller lets go of the body)
+        hide_marker(enemy)
+        return
+
+    target = tracker.GetTarget(player)
+    gain, visible = 0.0, False
+    if target is not None:
+        perception = target.TargetData.SenseState.Perception
+        gain, visible = perception.GainValue, perception.bVisible
+
+    spotted = visible or gain >= SPOTTED_GAIN
+    if gain < MIN_GAIN and not visible:
+        hide_marker(enemy)
+        return
+    if spotted and not show_spotted.value:
+        hide_marker(enemy)
+        return
+    if distance_m(pawn, player) > max_distance.value:
+        hide_marker(enemy)
+        return
+
+    if weak_get(enemy.comp) is None and not make_marker(enemy, pawn):
+        return
+    fill = 1.0 if spotted else min(gain / SPOTTED_GAIN, 1.0)
+    set_marker(enemy, fill, spotted)
+
+
+def update() -> None:
+    player = find_player()
+    if player is None:
+        if state["enemies"]:
+            for enemy in state["enemies"].values():
+                destroy_marker(enemy)
+            state["enemies"] = {}
+            state["controllers"] = []
+        return
+    now = time.monotonic()
+    if now >= state["next_refresh"]:
+        state["next_refresh"] = now + ENEMY_REFRESH
+        refresh_enemies(player)
+    for enemy in list(state["enemies"].values()):
+        try:
+            update_enemy(enemy, player)
+        except Exception:  # noqa: BLE001
+            hide_marker(enemy)
+
+
+def tick(generation: int) -> None:
+    if generation != alive[0]:
+        return
+    try:
+        update()
+    except Exception:  # noqa: BLE001
+        logging.error(f"{LOG} Update failed")
+        traceback.print_exc()
+        state["next_refresh"] = time.monotonic() + 5.0
+    run_on_game_thread(lambda: tick(generation))
+
+
+# endregion
+
+
+def on_enable() -> None:
+    alive[0] += 1
+    generation = alive[0]
+    state["next_refresh"] = 0.0
+    run_on_game_thread(lambda: tick(generation))
+
+
+def on_disable() -> None:
+    alive[0] += 1
+    for enemy in state["enemies"].values():
+        destroy_marker(enemy)
+    state["enemies"] = {}
+    state["player"] = None
+    state["controllers"] = []
+
+
+mod = build_mod(on_enable=on_enable, on_disable=on_disable)
