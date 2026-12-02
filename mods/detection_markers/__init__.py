@@ -381,6 +381,10 @@ def add_label(bars: UObject) -> StatusLabel | None:
         label = unrealsdk.construct_object(template.Class, content.Outer, "IRRSDK_DetectionStatus", 0, template)
     else:
         label = unrealsdk.construct_object("IRRTextBlock", content.Outer, "IRRSDK_DetectionStatus")
+    # Copying the template copies its slot too, which still points at the template's panel -
+    # adding the copy anywhere would then try to remove it from that panel (and crash if the
+    # panel's gone)
+    label.Slot = None
     try:
         label.SetAutoWrapText(False)
     except Exception:  # noqa: BLE001

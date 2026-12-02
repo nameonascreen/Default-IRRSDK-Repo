@@ -6,12 +6,12 @@
     {
       "id": "detection_markers",
       "name": "Detection Markers",
-      "version": "1.4.0",
+      "version": "1.4.1",
       "author": "IRRSDK",
       "description": "Shows an eye over enemies that are noticing you, and your detection status above the health bar.",
       "download": "dist/detection_markers.sdkmod",
-      "sha256": "bc72fca05e70d30e35adb70b7103c8d11a8e87d7f64be098b059a0574f351c3e",
-      "size": 14160
+      "sha256": "d54bcfca7c0e9429133791bdae3afad7650378e97a4e9086e51437509dc1b56b",
+      "size": 14259
     },
     {
       "id": "enhanced_actions",
