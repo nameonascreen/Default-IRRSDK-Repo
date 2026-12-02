@@ -56,6 +56,10 @@ EVALUATE_INTERVAL = 0.25
 # An enemy after you counts as fighting (rather than searching) if it saw you, shot at you or got
 # shot by you this recently
 EVENT_WINDOW = 3.0
+# ...or lost sight of you this recently (going behind cover mid-fight)
+LOST_SIGHT_GRACE = 2.0
+# Per-enemy readings, written while enemies are after you, for tuning the status
+DEBUG_FILE = Path(__file__).resolve().parents[2] / "detection_debug.txt"
 ENEMY_REFRESH = 2.0
 CONTROLLER_RESCAN = 15.0
 
@@ -97,6 +101,16 @@ show_status = BoolOption(
 )
 
 
+debug_log = BoolOption(
+    "Debug Log",
+    True,
+    description=(
+        "Writes what each enemy is doing about you to sdk_mods/detection_debug.txt while they're "
+        "after you, for tuning the status."
+    ),
+)
+
+
 class Enemy:
     def __init__(self, pawn: UObject, tracker: UObject, extra: dict[str, UObject | None]) -> None:
         self.pawn = WeakPointer(pawn)
@@ -129,6 +143,7 @@ state: dict[str, Any] = {
     "next_evaluate": 0.0,
 }
 alive = [0]
+debug: dict[str, Any] = {"next": 0.0, "errors": {}}
 
 
 # region Helpers
@@ -559,27 +574,45 @@ def raise_alert(now: float, detector: Enemy | None) -> None:
             hide_marker(other)
 
 
-def recent(target: UObject, func: str, window: float) -> bool:
-    """Asks an enemy's target data whether something (seen you, been shot at by you...) happened
-    within the last few seconds."""
+def call(obj: UObject, func: str, *args: Any) -> Any:
+    """Calls a game function, returning None (and noting the error once for the debug log) if it
+    fails."""
     try:
-        result = getattr(target, func)(window)
-    except Exception:  # noqa: BLE001
-        try:
-            result = getattr(target, func)()
-        except Exception:  # noqa: BLE001
-            return False
+        return getattr(obj, func)(*args)
+    except Exception as ex:  # noqa: BLE001
+        errors = debug["errors"]
+        key = f"{func}{len(args)}"
+        if key not in errors:
+            errors[key] = f"{type(ex).__name__}: {ex}"
+        return None
+
+
+def truthy(result: Any) -> bool:
+    """The bool a game function returned (out params come back as a tuple after it)."""
     if isinstance(result, tuple):
-        happened, since = result[0], result[1]
-        return bool(happened) and since <= window
+        result = result[0] if result else None
     return bool(result)
+
+
+def recent(target: UObject, func: str, window: float) -> tuple[bool, Any]:
+    """
+    Asks an enemy's target data whether something (seen you, been shot at by you...) happened
+    within the last few seconds. Returns whether it did, and the raw result for the debug log.
+    """
+    result = call(target, func, window)
+    if result is None:
+        result = call(target, func)
+    if isinstance(result, tuple) and len(result) >= 2:  # noqa: PLR2004
+        happened, since = result[0], result[1]
+        return bool(happened) and isinstance(since, (int, float)) and since <= window, result
+    return bool(result), result
 
 
 def evaluate_enemies(now: float, player: UObject) -> None:
     """
     Works out what the enemies are doing about you, a few times a second:
-    - in combat: an enemy after you can see you, or has seen you, shot at you, been shot by you,
-      or fired, in the last few seconds
+    - in combat: an enemy after you can see you, can shoot you, only just lost sight of you, or
+      has just shot at you / been hit by you
     - searching: an enemy is still after you (not at peace, you're its target) or searching for
       you, but isn't fighting
     - hidden: no enemy is after you
@@ -587,11 +620,12 @@ def evaluate_enemies(now: float, player: UObject) -> None:
     if now < state.get("next_evaluate", 0.0):
         return
     state["next_evaluate"] = now + EVALUATE_INTERVAL
-    try:
-        world_time = unrealsdk.find_class("GameplayStatics").ClassDefaultObject.GetTimeSeconds(player)
-    except Exception:  # noqa: BLE001
+    world_time = call(unrealsdk.find_class("GameplayStatics").ClassDefaultObject, "GetTimeSeconds", player)
+    if not isinstance(world_time, (int, float)):
         world_time = None
 
+    write_debug = debug_log.value and now >= debug["next"]
+    lines: list[str] = []
     combat = searching = 0
     for enemy in state["enemies"].values():
         pawn = weak_get(enemy.pawn)
@@ -603,43 +637,80 @@ def evaluate_enemies(now: float, player: UObject) -> None:
             if target is None:
                 continue
             perception = target.TargetData.SenseState.Perception
-            sees = perception.bVisible or perception.GainValue >= SPOTTED_GAIN
+            visible = bool(perception.bVisible)
+            sees = visible or perception.GainValue >= SPOTTED_GAIN
 
             behavior = weak_get(enemy.behavior)
-            after_you = False
-            if behavior is not None and not behavior.bIsAtPeace:
-                after_you = bool(target.IsCurrentTarget())
+            at_peace = behavior.bIsAtPeace if behavior is not None else None
+            current = truthy(call(target, "IsCurrentTarget"))
+            after_you = at_peace is False and current
             search = weak_get(enemy.search)
             is_searching = False
             if search is not None and search.bSearchActive:
                 is_searching = any(same(t, target) for t in search.ActiveSearchTargets)
-            if not (sees or after_you or is_searching):
+            if not (sees or after_you or is_searching or perception.GainValue >= MIN_GAIN):
                 continue
 
-            fired = False
-            data = weak_get(enemy.data)
-            if data is not None and world_time is not None and after_you:
-                fired = world_time - data.AIData.LastGunfireTime < EVENT_WINDOW
-            fighting = (
-                sees
-                or fired
-                or recent(target, "GetTargetSeen", EVENT_WINDOW)
-                or recent(target, "GetHasTargetShotAtMe", EVENT_WINDOW)
-                or recent(target, "GetHasTargetDamageMe", EVENT_WINDOW)
+            # How long ago the enemy lost sight of you (the game's own timestamp)
+            lost_for = None
+            if world_time is not None and not visible:
+                lost_for = world_time - perception.TimeIsVisibleChanged
+            shootable = truthy(call(tracker, "HasShootableTarget"))
+            seen, seen_raw = recent(target, "GetTargetSeen", EVENT_WINDOW)
+            shot, shot_raw = recent(target, "GetHasTargetShotAtMe", EVENT_WINDOW)
+            hurt, hurt_raw = recent(target, "GetHasTargetDamageMe", EVENT_WINDOW)
+
+            fighting = sees or (
+                after_you
+                and (
+                    shootable
+                    or (lost_for is not None and 0 <= lost_for < LOST_SIGHT_GRACE)
+                    or shot
+                    or hurt
+                )
             )
-            if fighting and not (is_searching and not sees):
+            if fighting:
                 combat += 1
-            else:
+            elif after_you or is_searching:
                 searching += 1
-        except Exception:  # noqa: BLE001
+
+            if write_debug:
+                data = weak_get(enemy.data)
+                gunfire = data.AIData.LastGunfireTime if data is not None else None
+                lines.append(
+                    f"  {str(pawn.Name)[-10:]} d={distance_m(pawn, player):.0f} peace={at_peace} "
+                    f"cur={current} vis={visible} gain={perception.GainValue:.2f} "
+                    f"visT={perception.TimeIsVisibleChanged:.1f} lost={lost_for} "
+                    f"search={is_searching} shootable={shootable} seen={seen_raw} "
+                    f"shot={shot_raw} hurt={hurt_raw} gunfire={gunfire} "
+                    f"-> {'FIGHT' if fighting else ('HUNT' if after_you or is_searching else '-')}",
+                )
+        except Exception as ex:  # noqa: BLE001
+            if write_debug:
+                lines.append(f"  error: {ex}")
             continue
 
     new = "combat" if combat else ("searching" if searching else "hidden")
     if new != state["status"]:
         logging.misc(f"{LOG} Status {state['status']} -> {new} ({combat} fighting, {searching} hunting)")
+    if write_debug and (lines or new != state["status"]):
+        debug["next"] = now + 1.0
+        header = f"t={now:.1f} world={world_time} status={new} fighting={combat} hunting={searching}"
+        if debug["errors"]:
+            header += f" errors={debug['errors']}"
+            debug["errors"] = {}
+        write_debug_lines([header, *lines])
     state["status"] = new
     if new == "hidden":
         state["alerted"] = False
+
+
+def write_debug_lines(lines: list[str]) -> None:
+    try:
+        with DEBUG_FILE.open("a", encoding="utf-8") as file:
+            file.write("\n".join(lines) + "\n")
+    except OSError:
+        pass
 
 
 def same(a: UObject | None, b: UObject | None) -> bool:
@@ -715,6 +786,10 @@ def tick(generation: int, last: float) -> None:
 
 def on_enable() -> None:
     logging.info(f"{LOG} Enabled")
+    try:
+        DEBUG_FILE.write_text("", encoding="utf-8")
+    except OSError:
+        pass
     alive[0] += 1
     generation = alive[0]
     state["next_refresh"] = 0.0

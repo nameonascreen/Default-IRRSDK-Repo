@@ -1,6 +1,6 @@
 [project]
 name = "detection_markers"
-version = "1.3.0"
+version = "1.3.1"
 description = "Shows an eye over enemies that are noticing you, and your detection status above the health bar."
 authors = [{ name = "IRRSDK" }]
 requires-python = ">=3.13"
