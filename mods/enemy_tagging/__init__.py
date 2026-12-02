@@ -46,6 +46,8 @@ HALO_RINGS = ((0.6, 1.0), (1.2, 0.55), (2.0, 0.22))
 HALO_DIRECTIONS = 8
 HALO_OPACITY = 0.95
 FILL_OPACITY = 0.3
+# The fast glow's fill (drawn by a material, which comes out stronger for the same value)
+FAST_FILL_OPACITY = 0.14
 CAPTURE_FLAGS_OFF = (
     "Lighting",
     "GlobalIllumination",
@@ -436,11 +438,14 @@ def ensure_glow(pc: UObject) -> bool:
     # Fast: depth only, rendered as part of the main view (far cheaper than a separate render) -
     # the enemies come out bright on black, and the game's radial menu material turns that into
     # a shape on the HUD. The full-quality capture is the fallback if that material's missing.
-    fill_mat = make_shape_material(pc, target, FILL_OPACITY)
+    # The fill shows a copy of the capture made alongside the halo, so both are from the same frame
+    # (the capture itself can be a frame newer, which made the halo slip off the silhouette)
+    fill_copy = first(krl.CreateRenderTarget2D(pawn, w, h, 2, color(0, 0, 0, 0), False, False))
+    fill_mat = make_shape_material(pc, fill_copy, FAST_FILL_OPACITY) if fill_copy is not None else None
     halo_mat = make_shape_material(pc, spread, HALO_OPACITY)
     # Black silhouette, drawn over white: gives a texture that's white everywhere except where the
     # enemies are - used to cut them out of the halo
-    cutout_mat = make_shape_material(pc, target, 1.0, (0.0, 0.0, 0.0))
+    cutout_mat = make_shape_material(pc, fill_copy, 1.0, (0.0, 0.0, 0.0)) if fill_copy is not None else None
     cutout = first(krl.CreateRenderTarget2D(pawn, w, h, 2, color(1, 1, 1, 1), False, False))
     fast = fill_mat is not None and halo_mat is not None and cutout_mat is not None and cutout is not None
     if fast:
@@ -469,12 +474,13 @@ def ensure_glow(pc: UObject) -> bool:
     state["halo"] = WeakPointer(halo)
     state["fast"] = fast
     state["cutout"] = WeakPointer(cutout) if cutout is not None else None
+    state["fill_copy"] = WeakPointer(fill_copy) if fill_copy is not None else None
     state["cutout_mat"] = WeakPointer(cutout_mat) if cutout_mat is not None else None
     state["mask_size"] = (w, h)
     state["draws"] = Draws(w, h)
     update_capture_list()
 
-    widget = make_widget(pc, fill_mat or mask, halo_mat or halo, [mask, halo, cutout, cutout_mat])
+    widget = make_widget(pc, fill_mat or mask, halo_mat or halo, [mask, halo, cutout, cutout_mat, fill_copy])
     if widget is None:
         return False
     state["widget"] = WeakPointer(widget)
@@ -606,7 +612,7 @@ def destroy_glow() -> None:
             capture.K2_DestroyComponent(capture)
         except Exception:  # noqa: BLE001
             pass
-    for key in ("widget", "widget_parent", "capture", "target", "mask", "spread", "halo", "icon_layer", "cutout", "cutout_mat"):
+    for key in ("widget", "widget_parent", "capture", "target", "mask", "spread", "halo", "icon_layer", "cutout", "cutout_mat", "fill_copy"):
         state[key] = None
     state["glow_images"] = []
     state.pop("captured_rot", None)
@@ -730,12 +736,14 @@ def update_mask(pc: UObject) -> None:
         # The fill shows the capture directly. For the halo: the capture spread outwards (added up
         # at offsets), then multiplied by the cutout to remove the enemies themselves
         cutout, cutout_mat = weak_get(state.get("cutout")), weak_get(state.get("cutout_mat"))
-        if cutout is None or cutout_mat is None:
+        fill_copy = weak_get(state.get("fill_copy"))
+        if cutout is None or cutout_mat is None or fill_copy is None:
             destroy_glow()
             return
+        draw_to(pc, fill_copy, [(target, cache.zero, cache.full)], clear=cache.black, blend=3)
         cache.krl.ClearRenderTarget2D(pc, cutout, cache.clear)
         cache.krl.DrawMaterialToRenderTarget(pc, cutout, cutout_mat)
-        draw_to(pc, spread, [(target, offset, strength) for offset, strength in cache.spread_add],
+        draw_to(pc, spread, [(fill_copy, offset, strength) for offset, strength in cache.spread_add],
                 clear=cache.black, blend=3, then=[(cutout, cache.zero, cache.full, 4)])
         return
     draw_to(pc, mask, [(target, cache.zero, cache.full)])
