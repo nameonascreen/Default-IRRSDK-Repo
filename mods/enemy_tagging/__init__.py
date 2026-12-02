@@ -425,6 +425,7 @@ def ensure_glow(pc: UObject) -> bool:
     mask = first(krl.CreateRenderTarget2D(pawn, w, h, 2, color(1, 1, 1, 0), False, False))  # RGBA8
     spread = first(krl.CreateRenderTarget2D(pawn, w, h, 2, color(1, 1, 1, 1), False, False))
     halo = first(krl.CreateRenderTarget2D(pawn, w, h, 2, color(1, 1, 1, 0), False, False))
+    converted = first(krl.CreateRenderTarget2D(pawn, w, h, 2, color(1, 1, 1, 0), False, False))
     capture = first(
         pawn.AddComponentByClass(
             unrealsdk.find_class("SceneCaptureComponent2D"), False, unrealsdk.make_struct("Transform"), False,
@@ -433,7 +434,17 @@ def ensure_glow(pc: UObject) -> bool:
     if target is None or mask is None or spread is None or halo is None or capture is None:
         return False
     capture.TextureTarget = target
-    capture.CaptureSource = 0  # Scene colour, with the capture alpha marking where enemies are
+    converter = make_converter(pc, target) if state.get("fast") is not False else None
+    if converter is not None:
+        # Fast: depth only, rendered as part of the main view - the enemies come out bright on
+        # black, and the converter material turns that brightness into a mask
+        capture.CaptureSource = 5
+        try:
+            capture.bRenderInMainRenderer = True
+        except Exception:  # noqa: BLE001
+            converter = None
+    if converter is None:
+        capture.CaptureSource = 0  # Scene colour, with the capture alpha marking where enemies are
     capture.PrimitiveRenderMode = 2  # Only what's in the show-only list
     capture.bCaptureEveryFrame = False
     capture.bCaptureOnMovement = False
@@ -449,11 +460,14 @@ def ensure_glow(pc: UObject) -> bool:
     state["mask"] = WeakPointer(mask)
     state["spread"] = WeakPointer(spread)
     state["halo"] = WeakPointer(halo)
+    state["converted"] = WeakPointer(converted)
+    state["converter"] = WeakPointer(converter) if converter is not None else None
+    state["calibration_frames"] = 0
     state["mask_size"] = (w, h)
     state["draws"] = Draws(w, h)
     update_capture_list()
 
-    widget = make_widget(pc, mask, halo)
+    widget = make_widget(pc, mask, halo, [converted, converter])
     if widget is None:
         return False
     state["widget"] = WeakPointer(widget)
@@ -482,7 +496,7 @@ def hud_content() -> UObject | None:
     return None
 
 
-def make_widget(_pc: UObject, mask: UObject, halo: UObject) -> UObject | None:
+def make_widget(_pc: UObject, mask: UObject, halo: UObject, extra: list[UObject | None]) -> UObject | None:
     """A full-screen layer on the HUD showing the halo and the fill, plus the icons."""
     content = hud_content()
     if content is None:
@@ -515,10 +529,13 @@ def make_widget(_pc: UObject, mask: UObject, halo: UObject) -> UObject | None:
     add_layer(halo, HALO_OPACITY)
     # The spread texture is never shown, but something has to reference it or the garbage collector
     # takes it (the mod's own references don't count)
-    keeper = unrealsdk.construct_object("Image", tree)
-    keeper.SetBrushResourceObject(state["spread"]())
-    keeper.SetVisibility(1)  # Collapsed
-    canvas.AddChildToCanvas(keeper)
+    for kept in (state["spread"](), *extra):
+        if kept is None:
+            continue
+        keeper = unrealsdk.construct_object("Image", tree)
+        keeper.SetBrushResourceObject(kept)
+        keeper.SetVisibility(1)  # Collapsed
+        canvas.AddChildToCanvas(keeper)
 
     icons = unrealsdk.construct_object("CanvasPanel", tree)
     icon_slot = canvas.AddChildToCanvas(icons)
@@ -528,6 +545,70 @@ def make_widget(_pc: UObject, mask: UObject, halo: UObject) -> UObject | None:
     state["glow_images"] = glow_images
     state["widget_parent"] = WeakPointer(content)
     return canvas
+
+
+CONVERTER = "/Game/ThirdParty/GenericRadialMenus/Materials/M_RadialMenu_Inst.M_RadialMenu_Inst"
+
+
+def make_converter(pc: UObject, target: UObject) -> UObject | None:
+    """
+    A HUD material (the game's radial menu one) that uses a texture's brightness as its opacity -
+    fed the depth capture, it draws the enemies as a solid shape and leaves everything else clear.
+    """
+    base = load_object(CONVERTER)
+    if base is None:
+        return None
+    try:
+        klib = unrealsdk.find_class("KismetMaterialLibrary").ClassDefaultObject
+        mid = klib.CreateDynamicMaterialInstance(pc, base, "None", 0)
+        white = color(1, 1, 1, 1)
+        for name in ("InnerRingColor", "OuterRingColor", "RingMainColor", "UnhighlightColor"):
+            mid.SetVectorParameterValue(name, white)
+        # (The same settings that drew a clean silhouette in testing)
+        for name, value in (("MainOpacity", 1.0), ("UnhighlightedOpacity", 1.0), ("Segments", 1.0)):
+            mid.SetScalarParameterValue(name, value)
+        mid.SetTextureParameterValue("RadialTexture", target)
+        return mid
+    except Exception:  # noqa: BLE001
+        report("Couldn't set up the fast glow")
+        return None
+
+
+def calibrate(pc: UObject, converted: UObject, tags: list[Tag]) -> None:
+    """
+    Works out (once) how the converter's output comes out: alpha = coverage ("direct"), or
+    1 - coverage ("inverted"), by reading it where a tagged enemy is and in a corner. If it can't
+    tell after a while, the fast path is given up for the full-quality capture.
+    """
+    krl = state["draws"].krl
+    w, h = state["mask_size"]
+    vx, vy = viewport_size(pc)
+    for tag in tags:
+        pawn = weak_get(tag.pawn)
+        if pawn is None:
+            continue
+        result = pc.ProjectWorldLocationToScreen(pawn.K2_GetActorLocation(), unrealsdk.make_struct("Vector2D"), False)
+        values = result if isinstance(result, tuple) else (result,)
+        screen = next((v for v in values[1:] if hasattr(v, "X")), None)
+        if not values[0] or screen is None or not (0 <= screen.X < vx and 0 <= screen.Y < vy):
+            continue
+        x, y = int(screen.X * w / vx), int(screen.Y * h / vy)
+
+        def alpha(px: int, py: int) -> float:
+            c = first(krl.ReadRenderTargetRawPixel(pc, converted, px, py, False))
+            return c.A / 255.0 if c.A > 1.0 else c.A
+
+        inside, outside = alpha(x, y), alpha(2, 2)
+        state["calibration_frames"] += 1
+        if inside > 0.5 > outside:
+            state["fast"] = "direct"
+        elif outside > 0.5 > inside:
+            state["fast"] = "inverted"
+        elif state["calibration_frames"] > 30:
+            logging.warning(f"{LOG} The fast glow didn't work here - using the full-quality one")
+            state["fast"] = False
+            destroy_glow()
+        return
 
 
 def destroy_glow() -> None:
@@ -544,10 +625,11 @@ def destroy_glow() -> None:
             capture.K2_DestroyComponent(capture)
         except Exception:  # noqa: BLE001
             pass
-    for key in ("widget", "widget_parent", "capture", "target", "mask", "spread", "halo", "icon_layer"):
+    for key in ("widget", "widget_parent", "capture", "target", "mask", "spread", "halo", "icon_layer", "converted", "converter"):
         state[key] = None
     state["glow_images"] = []
     state.pop("captured_rot", None)
+    state.pop("fill_source", None)
     for tag in state["tags"].values():
         tag.icon_widget = None
 
@@ -650,9 +732,34 @@ def update_mask(pc: UObject) -> None:
         destroy_glow()
         return
     cache: Draws = state["draws"]
-    draw_to(pc, mask, [(target, cache.zero, cache.full)])
-    draw_to(pc, spread, [(mask, offset, strength) for offset, strength in cache.spread])
-    draw_to(pc, halo, [(spread, cache.zero, cache.full), (mask, cache.zero, cache.full)])
+    converter = weak_get(state.get("converter"))
+    source = mask
+    if converter is not None:
+        converted = weak_get(state.get("converted"))
+        if converted is None:
+            destroy_glow()
+            return
+        cache.krl.ClearRenderTarget2D(pc, converted, color(1, 1, 1, 0))
+        cache.krl.DrawMaterialToRenderTarget(pc, converted, converter)
+        mode = state.get("fast")
+        if mode is None:
+            calibrate(pc, converted, live_tags(time.monotonic()))
+            mode = state.get("fast")
+        if mode == "direct":
+            source = converted
+        elif mode == "inverted":
+            draw_to(pc, mask, [(converted, cache.zero, cache.full)])
+        else:
+            return
+        if source is not mask and state.get("fill_source") != "converted":
+            state["fill_source"] = "converted"
+            fill = state["glow_images"][0]()
+            if fill is not None:
+                fill.SetBrushResourceObject(converted)
+    else:
+        draw_to(pc, mask, [(target, cache.zero, cache.full)])
+    draw_to(pc, spread, [(source, offset, strength) for offset, strength in cache.spread])
+    draw_to(pc, halo, [(spread, cache.zero, cache.full), (source, cache.zero, cache.full)])
 
 
 def faction_icon(pawn: UObject) -> UObject | None:
