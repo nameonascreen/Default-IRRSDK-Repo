@@ -463,6 +463,15 @@ def health_opacity(entry: StatusLabel) -> float:
         if widget is bars:
             break
         widget = widget.GetParent()
+    # The bars' own root widget has no parent panel, so the walk above stops short of the bars
+    # themselves - and those are what the HUD collapses when it auto-hides
+    if bars is not None:
+        try:
+            if int(bars.GetVisibility()) in (1, 2):
+                return 0.0
+            opacity *= bars.GetRenderOpacity()
+        except Exception:  # noqa: BLE001
+            pass
     return max(0.0, min(1.0, opacity))
 
 
