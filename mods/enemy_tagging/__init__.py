@@ -464,6 +464,18 @@ def ensure_glow(pc: UObject) -> bool:
         ),
     )
     fill_mat = make_shape_material(pc, hidden_copy, FAST_FILL_OPACITY) if hidden_copy is not None else None
+    # Your own arms and gun: a third depth capture of just you, turned into a texture that's white
+    # except where they are, which the halo and fill are multiplied by so they stay behind them
+    view_target = first(krl.CreateRenderTarget2D(pawn, w, h, 6, color(0, 0, 0, 1), False, False))
+    view_cut = first(krl.CreateRenderTarget2D(pawn, w, h, 2, color(1, 1, 1, 1), False, False))
+    view_cut_mat = make_shape_material(pc, view_target, 1.0, (0.0, 0.0, 0.0)) if view_target is not None else None
+    view_capture = None
+    if view_target is not None and view_cut is not None and view_cut_mat is not None:
+        view_capture = first(
+            pawn.AddComponentByClass(
+                unrealsdk.find_class("SceneCaptureComponent2D"), False, unrealsdk.make_struct("Transform"), False,
+            ),
+        )
     halo_mat = make_shape_material(pc, spread, FAST_HALO_OPACITY)
     # Black silhouette, drawn over white: gives a texture that's white everywhere except where the
     # enemies are - used to cut them out of the halo
@@ -485,6 +497,16 @@ def ensure_glow(pc: UObject) -> bool:
             hidden_capture.TextureTarget = hidden_target
         except Exception:  # noqa: BLE001
             fast = False
+    if view_capture is not None:
+        try:
+            if not fast:
+                raise RuntimeError
+            view_capture.CaptureSource = 5
+            view_capture.bRenderInMainRenderer = True
+            view_capture.TextureTarget = view_target
+        except Exception:  # noqa: BLE001
+            view_capture.K2_DestroyComponent(view_capture)
+            view_capture = None
     if not fast:
         fill_mat = halo_mat = None
         capture.CaptureSource = 0  # Scene colour, with the capture alpha marking where enemies are
@@ -496,7 +518,7 @@ def ensure_glow(pc: UObject) -> bool:
     flags = []
     for name in CAPTURE_FLAGS_OFF:
         flags.append(unrealsdk.make_struct("EngineShowFlagsSetting", ShowFlagName=name, Enabled=False))
-    for cap in (capture, hidden_capture):
+    for cap in (capture, hidden_capture, view_capture):
         if cap is None:
             continue
         cap.PrimitiveRenderMode = 2  # Only what's in the show-only list
@@ -517,12 +539,18 @@ def ensure_glow(pc: UObject) -> bool:
     state["hidden_target"] = WeakPointer(hidden_target) if hidden_target is not None else None
     state["hidden_copy"] = WeakPointer(hidden_copy) if hidden_copy is not None else None
     state["hidden_count"] = -1
+    state["view_capture"] = WeakPointer(view_capture) if view_capture is not None else None
+    state["view_cut"] = WeakPointer(view_cut) if view_capture is not None else None
+    state["view_cut_mat"] = WeakPointer(view_cut_mat) if view_capture is not None else None
     state["mask_size"] = (w, h)
     state["draws"] = Draws(w, h)
     update_capture_list()
 
     widget = make_widget(
-        pc, fill_mat or mask, halo_mat or halo, [mask, halo, cutout, cutout_mat, fill_copy, hidden_target, hidden_copy],
+        pc, fill_mat or mask, halo_mat or halo, [
+            mask, halo, cutout, cutout_mat, fill_copy, hidden_target, hidden_copy, view_target, view_cut,
+            view_cut_mat,
+        ],
     )
     if widget is None:
         return False
@@ -656,16 +684,18 @@ def destroy_glow() -> None:
             capture.K2_DestroyComponent(capture)
         except Exception:  # noqa: BLE001
             pass
-    hidden_capture = weak_get(state.get("hidden_capture"))
-    if hidden_capture is not None:
-        try:
-            hidden_capture.K2_DestroyComponent(hidden_capture)
-        except Exception:  # noqa: BLE001
-            pass
+    for key in ("hidden_capture", "view_capture"):
+        extra_capture = weak_get(state.get(key))
+        if extra_capture is not None:
+            try:
+                extra_capture.K2_DestroyComponent(extra_capture)
+            except Exception:  # noqa: BLE001
+                pass
     remove_late_hooks()
     for key in (
         "widget", "widget_parent", "capture", "target", "mask", "spread", "halo", "icon_layer", "cutout",
-        "cutout_mat", "fill_copy", "hidden_capture", "hidden_target", "hidden_copy",
+        "cutout_mat", "fill_copy", "hidden_capture", "hidden_target", "hidden_copy", "view_capture", "view_cut",
+        "view_cut_mat",
     ):
         state[key] = None
     state["pending_mask"] = False
@@ -704,6 +734,11 @@ def update_capture_list() -> None:
             actors.extend(attached_actors(pawn))
     capture.ShowOnlyActors = actors
     update_hidden_list()
+    view_capture = weak_get(state.get("view_capture"))
+    pc = find_controller()
+    pawn = pc.Pawn if pc is not None else None
+    if view_capture is not None and pawn is not None:
+        view_capture.ShowOnlyActors = [pawn, *attached_actors(pawn)]
 
 
 def update_hidden_list() -> None:
@@ -902,12 +937,20 @@ def update_mask(pc: UObject) -> None:
         if hidden_target is None or hidden_copy is None:
             destroy_glow()
             return
+        # Your arms and gun (white everywhere else), to keep the glow behind them
+        behind_view: list[tuple[UObject, WrappedStruct, WrappedStruct, int]] = []
+        view_cut, view_cut_mat = weak_get(state.get("view_cut")), weak_get(state.get("view_cut_mat"))
+        if view_cut is not None and view_cut_mat is not None:
+            cache.krl.ClearRenderTarget2D(pc, view_cut, cache.clear)
+            cache.krl.DrawMaterialToRenderTarget(pc, view_cut, view_cut_mat)
+            behind_view.append((view_cut, cache.zero, cache.full, 4))
         if state.get("hidden_count", 0) > 0:
-            draw_to(pc, hidden_copy, [(hidden_target, cache.zero, cache.full)], clear=cache.black, blend=3)
+            draw_to(pc, hidden_copy, [(hidden_target, cache.zero, cache.full)], clear=cache.black, blend=3,
+                    then=behind_view)
         cache.krl.ClearRenderTarget2D(pc, cutout, cache.clear)
         cache.krl.DrawMaterialToRenderTarget(pc, cutout, cutout_mat)
         draw_to(pc, spread, [(fill_copy, offset, strength) for offset, strength in cache.spread_add],
-                clear=cache.black, blend=3, then=[(cutout, cache.zero, cache.full, 4)])
+                clear=cache.black, blend=3, then=[(cutout, cache.zero, cache.full, 4), *behind_view])
         return
     draw_to(pc, mask, [(target, cache.zero, cache.full)])
     draw_to(pc, spread, [(mask, offset, strength) for offset, strength in cache.spread])
@@ -1084,6 +1127,10 @@ def update() -> None:
         if hidden and hidden_capture is not None:
             follow_camera(pc, hidden_capture)
             hidden_capture.CaptureScene()
+        view_capture = weak_get(state.get("view_capture"))
+        if view_capture is not None:
+            follow_camera(pc, view_capture)
+            view_capture.CaptureScene()
         stats["captures"] += 1
         if fast:
             state["pending_mask"] = True
