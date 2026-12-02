@@ -153,6 +153,8 @@ class Tag:
         self.expires = expires
         self.icon_widget: WeakPointer | None = None
         self.icon_checked = False
+        # Where they were when the last capture was taken
+        self.last_point: tuple[float, float, float] | None = None
 
 
 state: dict[str, Any] = {
@@ -951,6 +953,82 @@ def view_cut_wanted() -> bool:
     return state.get("view_wanted", True)
 
 
+# The glow textures can only be built from the captures a frame after they're taken (the game
+# draws them later in the frame than the mod can get at them - the late build above doesn't get
+# past that), so what's shown was seen from where the camera was last frame. To keep it on the
+# enemies while you move, it's slid by however far that view change moves them on screen.
+def camera_now(pc: UObject) -> tuple[tuple[float, float, float], tuple[float, float, float], float]:
+    cam = pc.PlayerCameraManager
+    loc, rot = cam.GetCameraLocation(), cam.GetCameraRotation()
+    return (loc.X, loc.Y, loc.Z), (rot.Pitch, rot.Yaw, rot.Roll), float(cam.GetFOVAngle())
+
+
+def project(
+    point: tuple[float, float, float],
+    camera: tuple[tuple[float, float, float], tuple[float, float, float], float],
+    width: float,
+    height: float,
+) -> tuple[float, float] | None:
+    """Where a world point lands on screen (pixels) for a camera, or None if it's behind it."""
+    (cx, cy, cz), (pitch, yaw, roll), fov = camera
+    sp, cp = math.sin(math.radians(pitch)), math.cos(math.radians(pitch))
+    sy, cy_ = math.sin(math.radians(yaw)), math.cos(math.radians(yaw))
+    sr, cr = math.sin(math.radians(roll)), math.cos(math.radians(roll))
+    forward = (cp * cy_, cp * sy, sp)
+    right = (sr * sp * cy_ - cr * sy, sr * sp * sy + cr * cy_, -sr * cp)
+    up = (-(cr * sp * cy_ + sr * sy), cy_ * sr - cr * sp * sy, cr * cp)
+    d = (point[0] - cx, point[1] - cy, point[2] - cz)
+    x = d[0] * forward[0] + d[1] * forward[1] + d[2] * forward[2]
+    if x < 1.0:
+        return None
+    y = d[0] * right[0] + d[1] * right[1] + d[2] * right[2]
+    z = d[0] * up[0] + d[1] * up[1] + d[2] * up[2]
+    scale = (width / 2) / math.tan(math.radians(fov) / 2)
+    return width / 2 + y / x * scale, height / 2 - z / x * scale
+
+
+def compensate_lag(pc: UObject, tags: list[Tag]) -> None:
+    now_cam = camera_now(pc)
+    last_cam = state.get("last_cam")
+    state["last_cam"] = now_cam
+    images = [w() for w in state.get("glow_images", [])]
+    shift = (0.0, 0.0)
+    if last_cam is not None:
+        lib = unrealsdk.find_class("WidgetLayoutLibrary").ClassDefaultObject
+        size = lib.GetViewportSize(pc)
+        size = next((v for v in (size if isinstance(size, tuple) else (size,)) if hasattr(v, "X")), None)
+        scale = lib.GetViewportScale(pc)
+        if size is not None and size.X > 0 and scale:
+            # Measured at the tagged enemy nearest the middle of the screen
+            best: tuple[float, tuple[float, float]] | None = None
+            for tag in tags:
+                pawn = weak_get(tag.pawn)
+                if pawn is None:
+                    continue
+                loc = pawn.K2_GetActorLocation()
+                point = (loc.X, loc.Y, loc.Z)
+                # (Where they were last frame too - they move as well)
+                last_point = tag.last_point or point
+                now_pos = project(point, now_cam, size.X, size.Y)
+                last_pos = project(last_point, last_cam, size.X, size.Y)
+                if now_pos is None or last_pos is None:
+                    continue
+                off_middle = abs(now_pos[0] - size.X / 2) + abs(now_pos[1] - size.Y / 2)
+                if best is None or off_middle < best[0]:
+                    best = (off_middle, ((now_pos[0] - last_pos[0]) / scale, (now_pos[1] - last_pos[1]) / scale))
+            if best is not None:
+                shift = best[1]
+    for tag in tags:
+        pawn = weak_get(tag.pawn)
+        if pawn is not None:
+            loc = pawn.K2_GetActorLocation()
+            tag.last_point = (loc.X, loc.Y, loc.Z)
+    translation = unrealsdk.make_struct("Vector2D", X=shift[0], Y=shift[1])
+    for image in images:
+        if image is not None:
+            image.SetRenderTranslation(translation)
+
+
 def follow_camera(pc: UObject, capture: UObject) -> None:
     cam = pc.PlayerCameraManager
     capture.FOVAngle = cam.GetFOVAngle()
@@ -1398,6 +1476,7 @@ def update() -> None:
     if not any_in_view(pc, tags):
         # Nothing to draw - skip the capture (the expensive part) entirely
         weak_get(state["widget"]).SetVisibility(1)
+        state["last_cam"] = None
         return
     layer = weak_get(state["widget"])
     if state.get("pending_mask"):
@@ -1412,6 +1491,8 @@ def update() -> None:
         # point in the frame - otherwise the glow trails a frame or two behind
         follow_camera(pc, capture)
         capture.CaptureScene()
+        if fast:
+            compensate_lag(pc, tags)
         world_capture = weak_get(state.get("world_capture"))
         if world_capture is not None:
             # Nothing past the enemies matters, and skipping it keeps this capture cheap
