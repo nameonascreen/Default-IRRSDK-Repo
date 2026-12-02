@@ -873,6 +873,7 @@ def on_disable() -> None:
     state["status"] = "hidden"
     state["next_evaluate"] = 0.0
     state["last_hit"] = -1e9
+    state["detector"] = None
     remove_status()
 
 
