@@ -1,0 +1,10 @@
+[project]
+name = "test_dummy"
+version = "1.0.0"
+description = "Spawns a harmless enemy in front of you (e.g. in the safehouse), for testing mods without going into a raid."
+authors = [{ name = "Claude" }, { name = "screen names" }]
+requires-python = ">=3.13"
+
+[tool.sdkmod]
+name = "Test Dummy"
+supported_games = ["IRR"]

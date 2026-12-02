@@ -65,6 +65,16 @@
       "download": "dist/secure_container.sdkmod",
       "sha256": "f82151bdab0281154c318496e937cd57a3cafb31cc3502287cc264f6829ade25",
       "size": 488370
+    },
+    {
+      "id": "test_dummy",
+      "name": "Test Dummy",
+      "version": "1.0.0",
+      "author": "Claude, screen names",
+      "description": "Spawns a harmless enemy in front of you (e.g. in the safehouse), for testing mods without going into a raid.",
+      "download": "dist/test_dummy.sdkmod",
+      "sha256": "964b04c9e7d7a161b753f4fecb4525beb8720954874c3a434b8ffe932ec6975f",
+      "size": 2498
     }
   ]
 }
