@@ -327,60 +327,48 @@ def destroy_marker(enemy: Enemy) -> None:
 # region Status text
 
 HUD_BARS_CLASS = "W_StaminaAndHealthBars_C"
+# [HIDDEN] stays up this long after the status changes to it
+HIDDEN_SHOW_TIME = 3.0
+LABEL_FADE_TIME = 0.4
+# Space between the text and the health bar, and where it goes if the bar can't be measured
+LABEL_GAP = 4.0
+DEFAULT_LABEL_BOTTOM = 40.0
+
 STATUS_STYLES = {
     "hidden": ("[HIDDEN]", (1.0, 1.0, 1.0, 1.0)),
     "searching": ("[SEARCHING]", (1.0, 0.85, 0.1, 1.0)),
     "combat": ("[IN COMBAT]", (0.95, 0.15, 0.1, 1.0)),
 }
 
-status: dict[str, Any] = {"labels": [], "next_search": 0.0, "shown": None}
+status: dict[str, Any] = {"labels": [], "next_search": 0.0, "shown": None, "changed_at": 0.0}
 
 
 def current_status(_now: float) -> str:
     return state["status"]
 
 
-def insert_child(panel: UObject, index: int, child: UObject) -> UObject:
-    """Inserts a widget into a vertical box at an index (UMG only exposes adding at the end)."""
-    moved = []
-    while panel.GetChildrenCount() > index:
-        widget = panel.GetChildAt(index)
-        slot = widget.Slot
-        layout: dict[str, Any] = {}
-        try:
-            p = slot.Padding
-            layout["padding"] = (p.Left, p.Top, p.Right, p.Bottom)
-            layout["h"] = int(slot.HorizontalAlignment)
-            layout["v"] = int(slot.VerticalAlignment)
-            layout["size"] = (int(slot.Size.SizeRule), slot.Size.Value)
-        except Exception:  # noqa: BLE001
-            pass
-        moved.append((widget, layout))
-        panel.RemoveChildAt(index)
-    new_slot = panel.AddChild(child)
-    for widget, layout in moved:
-        slot = panel.AddChild(widget)
-        try:
-            if "padding" in layout:
-                left, top, right, bottom = layout["padding"]
-                slot.SetPadding(
-                    unrealsdk.make_struct("/Script/SlateCore.Margin", Left=left, Top=top, Right=right, Bottom=bottom),
-                )
-                slot.SetHorizontalAlignment(layout["h"])
-                slot.SetVerticalAlignment(layout["v"])
-                rule, value = layout["size"]
-                slot.SetSize(unrealsdk.make_struct("/Script/UMG.SlateChildSize", SizeRule=rule, Value=value))
-        except Exception:  # noqa: BLE001
-            pass
-    return new_slot
+class StatusLabel:
+    """The status text on one HUD. It sits on the HUD itself rather than inside the health bars,
+    since those fade out on their own - its position is kept just above the health bar."""
+
+    def __init__(self, label: UObject, slot: UObject, bars: UObject, anchor: UObject) -> None:
+        self.label = WeakPointer(label)
+        self.slot = WeakPointer(slot)
+        self.bars = WeakPointer(bars)
+        # The health bar's size box - the text goes just above it
+        self.anchor = WeakPointer(anchor)
+        self.opacity = -1.0
+        self.next_place = 0.0
+        self.padding: tuple[float, float, float] | None = None
+        self.health_shown = False
 
 
-def add_label(bars: UObject) -> UObject | None:
-    """Adds the status text to a HUD's stamina and health bars, just above the health bar."""
+def add_label(bars: UObject) -> StatusLabel | None:
+    """Adds the status text to a HUD, just above the health bar."""
     health = getattr(bars, "W_HealthBar", None)
     size_box = health.GetParent() if health is not None else None
-    vbox = size_box.GetParent() if size_box is not None else None
-    if vbox is None:
+    content = bars.GetParent()
+    if size_box is None or content is None or not hasattr(content, "AddChildToOverlay"):
         return None
 
     # Styled like the HUD's other text (the magazine caliber readout), if it can be found
@@ -390,9 +378,9 @@ def add_label(bars: UObject) -> UObject | None:
     except Exception:  # noqa: BLE001
         pass
     if template is not None:
-        label = unrealsdk.construct_object(template.Class, bars.WidgetTree, "IRRSDK_DetectionStatus", 0, template)
+        label = unrealsdk.construct_object(template.Class, content.Outer, "IRRSDK_DetectionStatus", 0, template)
     else:
-        label = unrealsdk.construct_object("IRRTextBlock", bars.WidgetTree, "IRRSDK_DetectionStatus")
+        label = unrealsdk.construct_object("IRRTextBlock", content.Outer, "IRRSDK_DetectionStatus")
     try:
         label.SetAutoWrapText(False)
     except Exception:  # noqa: BLE001
@@ -402,57 +390,144 @@ def add_label(bars: UObject) -> UObject | None:
     except Exception:  # noqa: BLE001
         pass
     label.SetVisibility(3)  # HitTestInvisible
+    label.SetRenderOpacity(0.0)
 
-    slot = insert_child(vbox, vbox.GetChildIndex(size_box), label)
+    slot = content.AddChildToOverlay(label)
     try:
-        slot.SetHorizontalAlignment(unrealsdk.find_enum("/Script/SlateCore.EHorizontalAlignment")(2))
-        slot.SetPadding(unrealsdk.make_struct("/Script/SlateCore.Margin", Left=0.0, Top=0.0, Right=0.0, Bottom=4.0))
+        slot.SetHorizontalAlignment(unrealsdk.find_enum("/Script/SlateCore.EHorizontalAlignment")(2))  # Center
+        slot.SetVerticalAlignment(unrealsdk.find_enum("/Script/SlateCore.EVerticalAlignment")(3))  # Bottom
     except Exception:  # noqa: BLE001
         pass
+    entry = StatusLabel(label, slot, bars, size_box)
+    place_label(entry, force=True)
     logging.misc(f"{LOG} Added the status text to the HUD")
-    return label
+    return entry
 
 
-def update_status(now: float) -> None:
-    labels = [w for w in (weak() for weak in status["labels"]) if w is not None]
+def place_label(entry: StatusLabel, force: bool = False) -> None:
+    """Moves the text to just above the health bar, wherever that is on screen."""
+    slot, anchor = weak_get(entry.slot), weak_get(entry.anchor)
+    label = weak_get(entry.label)
+    if slot is None or anchor is None or label is None:
+        return
+    left = right = 0.0
+    bottom = DEFAULT_LABEL_BOTTOM
+    try:
+        lib = unrealsdk.find_class("SlateBlueprintLibrary").ClassDefaultObject
+        content_geo = label.GetParent().GetCachedGeometry()
+        anchor_geo = anchor.GetCachedGeometry()
+        size = lib.GetLocalSize(content_geo)
+        anchor_size = lib.GetLocalSize(anchor_geo)
+        if size.Y > 0 and anchor_size.X > 0:
+            top_left = lib.AbsoluteToLocal(
+                content_geo,
+                lib.LocalToAbsolute(anchor_geo, unrealsdk.make_struct("Vector2D", X=0.0, Y=0.0)),
+            )
+            bottom_right = lib.AbsoluteToLocal(
+                content_geo,
+                lib.LocalToAbsolute(anchor_geo, anchor_size),
+            )
+            bottom = max(0.0, size.Y - top_left.Y + LABEL_GAP)
+            offset = (top_left.X + bottom_right.X) / 2 - size.X / 2
+            left, right = (offset * 2, 0.0) if offset > 0 else (0.0, -offset * 2)
+    except Exception:  # noqa: BLE001
+        pass
+    padding = (round(left, 1), round(right, 1), round(bottom, 1))
+    if padding == entry.padding and not force:
+        return
+    entry.padding = padding
+    slot.SetPadding(
+        unrealsdk.make_struct("/Script/SlateCore.Margin", Left=padding[0], Top=0.0, Right=padding[1], Bottom=padding[2]),
+    )
+
+
+def health_opacity(entry: StatusLabel) -> float:
+    """How visible the health bar is right now (the HUD fades it out when it's not needed)."""
+    widget = weak_get(entry.anchor)
+    bars = weak_get(entry.bars)
+    opacity = 1.0
+    for _ in range(12):
+        if widget is None:
+            break
+        try:
+            if int(widget.GetVisibility()) in (1, 2):  # Collapsed / Hidden
+                return 0.0
+            opacity *= widget.GetRenderOpacity()
+        except Exception:  # noqa: BLE001
+            break
+        if widget is bars:
+            break
+        widget = widget.GetParent()
+    return max(0.0, min(1.0, opacity))
+
+
+def update_status(now: float, dt: float) -> None:
+    entries = [e for e in status["labels"] if weak_get(e.label) is not None]
     if not show_status.value:
-        if labels:
+        if entries:
             remove_status()
         return
-    if not labels and now >= status["next_search"]:
+    if not entries and now >= status["next_search"]:
         status["next_search"] = now + 5.0
         for bars in unrealsdk.find_all(HUD_BARS_CLASS, exact=False):
             if bars.Name.startswith("Default__"):
                 continue
             try:
-                label = add_label(bars)
+                entry = add_label(bars)
             except Exception:  # noqa: BLE001
                 traceback.print_exc()
-                label = None
-            if label is not None:
-                labels.append(label)
-        status["labels"] = [WeakPointer(w) for w in labels]
+                entry = None
+            if entry is not None:
+                entries.append(entry)
         status["shown"] = None
-    if not labels:
+    status["labels"] = entries
+    if not entries:
         return
 
     current = current_status(now)
-    if current == status["shown"]:
-        return
-    status["shown"] = current
-    text, rgba = STATUS_STYLES[current]
-    slate = unrealsdk.make_struct("SlateColor", SpecifiedColor=color(rgba))
-    for label in labels:
+    if current != status["shown"]:
+        status["shown"] = current
+        status["changed_at"] = now
+        text, rgba = STATUS_STYLES[current]
+        slate = unrealsdk.make_struct("SlateColor", SpecifiedColor=color(rgba))
+        for entry in entries:
+            label = weak_get(entry.label)
+            try:
+                label.SetText(text)
+                label.SetColorAndOpacity(slate)
+            except Exception:  # noqa: BLE001
+                pass
+
+    # Always shown while enemies are fighting or searching for you; [HIDDEN] shows for a few
+    # seconds after it changes, and otherwise only alongside the health bar
+    forced = current != "hidden" or now - status["changed_at"] < HIDDEN_SHOW_TIME
+    for entry in entries:
+        label = weak_get(entry.label)
+        if label is None:
+            continue
+        if now >= entry.next_place:
+            entry.next_place = now + 0.5
+            place_label(entry)
+        health = health_opacity(entry)
+        if (health > 0.5) != entry.health_shown:  # noqa: PLR2004
+            entry.health_shown = health > 0.5  # noqa: PLR2004
+            if debug_log.value:
+                write_debug_lines([f"t={now:.1f} health bar {'shown' if entry.health_shown else 'hidden'}"])
+        goal = max(1.0 if forced else 0.0, health)
+        if entry.opacity < 0 or goal >= entry.opacity:
+            # Appearing is instant; disappearing fades
+            entry.opacity = goal
+        else:
+            entry.opacity = max(goal, entry.opacity - dt / LABEL_FADE_TIME)
         try:
-            label.SetText(text)
-            label.SetColorAndOpacity(slate)
+            label.SetRenderOpacity(entry.opacity)
         except Exception:  # noqa: BLE001
             pass
 
 
 def remove_status() -> None:
-    for weak in status["labels"]:
-        label = weak()
+    for entry in status["labels"]:
+        label = weak_get(entry.label)
         if label is not None:
             try:
                 label.RemoveFromParent()
@@ -816,7 +891,7 @@ def update(dt: float) -> None:
     except Exception:  # noqa: BLE001
         traceback.print_exc()
     try:
-        update_status(now)
+        update_status(now, dt)
     except Exception:  # noqa: BLE001
         if not state.get("status_warned"):
             state["status_warned"] = True
