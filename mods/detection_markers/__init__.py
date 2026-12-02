@@ -194,6 +194,7 @@ def make_marker(enemy: Enemy, pawn: UObject) -> bool:
     enemy.widget = WeakPointer(widget)
     enemy.shown = True
     enemy.last = None
+    logging.misc(f"{LOG} Added a marker to {pawn.Name}")
     return True
 
 
@@ -271,6 +272,9 @@ def refresh_enemies(player: UObject) -> None:
         if trackers:
             found.append((d, pawn, trackers[0]))
     found.sort(key=lambda t: t[0])
+    if len(found) != state.get("last_count"):
+        state["last_count"] = len(found)
+        logging.misc(f"{LOG} Tracking {len(found)} enemies within {limit:.0f} m")
 
     enemies: dict[str, Enemy] = state["enemies"]
     keep = set()
@@ -333,6 +337,10 @@ def update() -> None:
         try:
             update_enemy(enemy, player)
         except Exception:  # noqa: BLE001
+            if not state.get("warned"):
+                state["warned"] = True
+                logging.error(f"{LOG} Couldn't update a marker")
+                traceback.print_exc()
             hide_marker(enemy)
 
 
@@ -352,6 +360,7 @@ def tick(generation: int) -> None:
 
 
 def on_enable() -> None:
+    logging.info(f"{LOG} Enabled")
     alive[0] += 1
     generation = alive[0]
     state["next_refresh"] = 0.0
