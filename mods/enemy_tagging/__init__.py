@@ -1517,7 +1517,9 @@ def update() -> None:
         cam = pc.PlayerCameraManager
         rot = cam.GetCameraRotation()
         state["captured_rot"] = (rot.Pitch, rot.Yaw, cam.GetFOVAngle())
-        shift_glow(unrealsdk.make_struct("Vector2D", X=0.0, Y=0.0))
+        if not fast:
+            # (The fast glow's slide is set by compensate_lag above)
+            shift_glow(unrealsdk.make_struct("Vector2D", X=0.0, Y=0.0))
     else:
         # In between captures, slide the last one to follow the camera's turning
         shift_glow(turn_offset(pc))
