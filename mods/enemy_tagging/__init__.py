@@ -39,7 +39,7 @@ GLOW_COLOR = (1.0, 0.12, 0.08)
 CAPTURE_SCALE = 0.3
 # The capture is the expensive part - it's only redone every this many frames, with the glow slid
 # to follow the camera in between
-CAPTURE_EVERY = 2
+CAPTURE_EVERY = 1
 # Halo: the silhouette spread outwards in rings at these offsets (capture pixels - the capture is
 # smaller than the screen), each ring this strong, so it fades out with distance
 HALO_RINGS = ((0.6, 1.0), (1.2, 0.55), (2.0, 0.22))
