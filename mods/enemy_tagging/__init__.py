@@ -61,6 +61,8 @@ OCCLUDE_BOOST = 60.0
 # The capture of everything only draws this far past the farthest tagged enemy (cm)
 OCCLUDE_MARGIN = 300.0
 LATE_HOOK_LIMIT = 6
+# Past this far into aiming with the binoculars, you're looking through them
+BINOCULAR_VIEW_ALPHA = 0.3
 CAPTURE_FLAGS_OFF = (
     "Lighting",
     "GlobalIllumination",
@@ -761,9 +763,64 @@ def update_capture_list() -> None:
     if pawn is not None:
         you = [pawn, *attached_actors(pawn)]
         if view_capture is not None:
-            view_capture.ShowOnlyActors = you
+            view_capture.ShowOnlyActors = []
+            view_capture.ShowOnlyComponents = first_person_parts(you)
         if world_capture is not None:
             world_capture.HiddenActors = you
+
+
+def first_person_parts(actors: list[UObject]) -> list[UObject]:
+    """
+    The parts of you that you actually see in first person. The capture doesn't skip the ones
+    hidden from your own view (your head, which sits right on the camera) or switched off (gear
+    that's stowed), so they're left out here.
+    """
+    primitive = unrealsdk.find_class("PrimitiveComponent")
+    parts: list[UObject] = []
+    for actor in actors:
+        try:
+            if actor.bHidden:
+                continue
+            found = actor.K2_GetComponentsByClass(primitive)
+        except Exception:  # noqa: BLE001
+            continue
+        for component in found if not isinstance(found, tuple) else found[0]:
+            try:
+                if component is None or component.bOwnerNoSee or component.bHiddenInGame:
+                    continue
+                if not component.IsVisible():
+                    continue
+            except Exception:  # noqa: BLE001
+                continue
+            parts.append(component)
+    return parts
+
+
+def view_cut_wanted() -> bool:
+    """
+    Whether to keep the glow behind your arms and gear. Not while looking through the binoculars:
+    the view through them replaces your arms, but the capture still sees the binoculars in front
+    of your face, which would hide the glow in the middle of the screen. Checked a few times a
+    second (finding the objects is slow).
+    """
+    now = time.monotonic()
+    if now >= state.get("next_view_check", 0.0):
+        state["next_view_check"] = now + 0.2
+        state["view_wanted"] = not (aim_alpha() > BINOCULAR_VIEW_ALPHA and holding_binoculars())
+    return state.get("view_wanted", True)
+
+
+def aim_alpha() -> float:
+    """How far into aiming down sights the player is (0-1, 0 if unknown)."""
+    best = 0.0
+    for ads in unrealsdk.find_all("FirstPersonWeaponADS", exact=False):
+        if ads.Name.startswith("Default__"):
+            continue
+        try:
+            best = max(best, float(ads.AimAlpha))
+        except Exception:  # noqa: BLE001
+            continue
+    return best
 
 
 def follow_camera(pc: UObject, capture: UObject) -> None:
@@ -934,7 +991,7 @@ def update_mask(pc: UObject) -> None:
         # Your arms and gun (white everywhere else), to keep the glow behind them
         behind_view: list[tuple[UObject, WrappedStruct, WrappedStruct, int]] = []
         view_cut, view_cut_mat = weak_get(state.get("view_cut")), weak_get(state.get("view_cut_mat"))
-        if view_cut is not None and view_cut_mat is not None:
+        if view_cut is not None and view_cut_mat is not None and state.get("view_this_frame"):
             cache.krl.ClearRenderTarget2D(pc, view_cut, cache.clear)
             cache.krl.DrawMaterialToRenderTarget(pc, view_cut, view_cut_mat)
             behind_view.append((view_cut, cache.zero, cache.full, 4))
@@ -1168,7 +1225,8 @@ def update() -> None:
             follow_camera(pc, world_capture)
             world_capture.CaptureScene()
         view_capture = weak_get(state.get("view_capture"))
-        if view_capture is not None:
+        state["view_this_frame"] = view_capture is not None and view_cut_wanted()
+        if state["view_this_frame"]:
             follow_camera(pc, view_capture)
             view_capture.CaptureScene()
         stats["captures"] += 1
