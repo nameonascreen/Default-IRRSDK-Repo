@@ -6,12 +6,12 @@
     {
       "id": "detection_markers",
       "name": "Detection Markers",
-      "version": "1.0.4",
+      "version": "1.1.0",
       "author": "IRRSDK",
-      "description": "Shows an eye over enemies that are noticing you, filling as they spot you.",
+      "description": "Shows an eye over enemies that are noticing you, and your detection status above the health bar.",
       "download": "dist/detection_markers.sdkmod",
-      "sha256": "f64565d45e02dc0002016e082e3757811138dca5af94648f3db6516f550b26f6",
-      "size": 8699
+      "sha256": "341f91a0572936b9c03486282af60b40c9a883909750379ffdb213282d5800d3",
+      "size": 10293
     },
     {
       "id": "enhanced_actions",

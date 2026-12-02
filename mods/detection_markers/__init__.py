@@ -26,7 +26,7 @@ from typing import Any
 
 import unrealsdk
 from keybinds.keybinds import run_on_game_thread
-from mods_base import SliderOption, build_mod
+from mods_base import BoolOption, SliderOption, build_mod
 from unrealsdk import logging
 from unrealsdk.unreal import UObject, WeakPointer
 
@@ -46,6 +46,8 @@ MARKER_SIZE = 40.0
 MAX_TRACKED = 24
 # How quickly the shown fill catches up with the real one (fraction of the gap closed per second)
 FILL_EASE = 8.0
+# While detected, you're in combat if an enemy has sensed you this recently, otherwise searched for
+COMBAT_GRACE = 4.0
 # Once you've been detected, no meters until no enemy has sensed you for this long
 FORGET_TIME = 20.0
 ENEMY_REFRESH = 2.0
@@ -74,6 +76,16 @@ detected_hold = SliderOption(
     description=(
         "How long (in seconds) the red marker stays up after an enemy has fully detected you. "
         "After that, no enemy gets a marker until they've all lost track of you."
+    ),
+)
+
+
+show_status = BoolOption(
+    "Show Status Text",
+    True,
+    description=(
+        "Shows your detection status above the health bar: [HIDDEN], [SEARCHING] (enemies have lost "
+        "you and are looking) or [IN COMBAT]."
     ),
 )
 
@@ -276,6 +288,147 @@ def destroy_marker(enemy: Enemy) -> None:
 
 
 # endregion
+# region Status text
+
+HUD_BARS_CLASS = "W_StaminaAndHealthBars_C"
+STATUS_STYLES = {
+    "hidden": ("[HIDDEN]", (1.0, 1.0, 1.0, 1.0)),
+    "searching": ("[SEARCHING]", (1.0, 0.85, 0.1, 1.0)),
+    "combat": ("[IN COMBAT]", (0.95, 0.15, 0.1, 1.0)),
+}
+
+status: dict[str, Any] = {"labels": [], "next_search": 0.0, "shown": None}
+
+
+def current_status(now: float) -> str:
+    if not state["alerted"]:
+        return "hidden"
+    return "combat" if now - state["last_sensed"] < COMBAT_GRACE else "searching"
+
+
+def insert_child(panel: UObject, index: int, child: UObject) -> UObject:
+    """Inserts a widget into a vertical box at an index (UMG only exposes adding at the end)."""
+    moved = []
+    while panel.GetChildrenCount() > index:
+        widget = panel.GetChildAt(index)
+        slot = widget.Slot
+        layout: dict[str, Any] = {}
+        try:
+            p = slot.Padding
+            layout["padding"] = (p.Left, p.Top, p.Right, p.Bottom)
+            layout["h"] = int(slot.HorizontalAlignment)
+            layout["v"] = int(slot.VerticalAlignment)
+            layout["size"] = (int(slot.Size.SizeRule), slot.Size.Value)
+        except Exception:  # noqa: BLE001
+            pass
+        moved.append((widget, layout))
+        panel.RemoveChildAt(index)
+    new_slot = panel.AddChild(child)
+    for widget, layout in moved:
+        slot = panel.AddChild(widget)
+        try:
+            if "padding" in layout:
+                left, top, right, bottom = layout["padding"]
+                slot.SetPadding(
+                    unrealsdk.make_struct("/Script/SlateCore.Margin", Left=left, Top=top, Right=right, Bottom=bottom),
+                )
+                slot.SetHorizontalAlignment(layout["h"])
+                slot.SetVerticalAlignment(layout["v"])
+                rule, value = layout["size"]
+                slot.SetSize(unrealsdk.make_struct("/Script/UMG.SlateChildSize", SizeRule=rule, Value=value))
+        except Exception:  # noqa: BLE001
+            pass
+    return new_slot
+
+
+def add_label(bars: UObject) -> UObject | None:
+    """Adds the status text to a HUD's stamina and health bars, just above the health bar."""
+    health = getattr(bars, "W_HealthBar", None)
+    size_box = health.GetParent() if health is not None else None
+    vbox = size_box.GetParent() if size_box is not None else None
+    if vbox is None:
+        return None
+
+    # Styled like the HUD's other text (the magazine caliber readout), if it can be found
+    template = None
+    try:
+        template = bars.Outer.Outer.W_WeaponUI.W_ShowMagCapacity.Caliber
+    except Exception:  # noqa: BLE001
+        pass
+    if template is not None:
+        label = unrealsdk.construct_object(template.Class, bars.WidgetTree, "IRRSDK_DetectionStatus", 0, template)
+    else:
+        label = unrealsdk.construct_object("IRRTextBlock", bars.WidgetTree, "IRRSDK_DetectionStatus")
+    try:
+        label.SetAutoWrapText(False)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        label.SetJustification(unrealsdk.find_enum("/Script/Slate.ETextJustify")(1))  # Center
+    except Exception:  # noqa: BLE001
+        pass
+    label.SetVisibility(3)  # HitTestInvisible
+
+    slot = insert_child(vbox, vbox.GetChildIndex(size_box), label)
+    try:
+        slot.SetHorizontalAlignment(unrealsdk.find_enum("/Script/SlateCore.EHorizontalAlignment")(2))
+        slot.SetPadding(unrealsdk.make_struct("/Script/SlateCore.Margin", Left=0.0, Top=0.0, Right=0.0, Bottom=4.0))
+    except Exception:  # noqa: BLE001
+        pass
+    logging.misc(f"{LOG} Added the status text to the HUD")
+    return label
+
+
+def update_status(now: float) -> None:
+    labels = [w for w in (weak() for weak in status["labels"]) if w is not None]
+    if not show_status.value:
+        if labels:
+            remove_status()
+        return
+    if not labels and now >= status["next_search"]:
+        status["next_search"] = now + 5.0
+        for bars in unrealsdk.find_all(HUD_BARS_CLASS, exact=False):
+            if bars.Name.startswith("Default__"):
+                continue
+            try:
+                label = add_label(bars)
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
+                label = None
+            if label is not None:
+                labels.append(label)
+        status["labels"] = [WeakPointer(w) for w in labels]
+        status["shown"] = None
+    if not labels:
+        return
+
+    current = current_status(now)
+    if current == status["shown"]:
+        return
+    status["shown"] = current
+    text, rgba = STATUS_STYLES[current]
+    slate = unrealsdk.make_struct("SlateColor", SpecifiedColor=color(rgba))
+    for label in labels:
+        try:
+            label.SetText(text)
+            label.SetColorAndOpacity(slate)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def remove_status() -> None:
+    for weak in status["labels"]:
+        label = weak()
+        if label is not None:
+            try:
+                label.RemoveFromParent()
+            except Exception:  # noqa: BLE001
+                pass
+    status["labels"] = []
+    status["shown"] = None
+
+
+# endregion
 # region Updating
 
 
@@ -423,6 +576,13 @@ def update(dt: float) -> None:
         state["next_refresh"] = now + ENEMY_REFRESH
         refresh_enemies(player)
     check_alert(now)
+    try:
+        update_status(now)
+    except Exception:  # noqa: BLE001
+        if not state.get("status_warned"):
+            state["status_warned"] = True
+            logging.error(f"{LOG} Couldn't update the status text")
+            traceback.print_exc()
     for enemy in list(state["enemies"].values()):
         try:
             update_enemy(enemy, player, now, dt)
@@ -467,6 +627,7 @@ def on_disable() -> None:
     state["player"] = None
     state["controllers"] = []
     state["alerted"] = False
+    remove_status()
 
 
 mod = build_mod(on_enable=on_enable, on_disable=on_disable)
