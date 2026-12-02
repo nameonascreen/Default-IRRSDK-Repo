@@ -37,7 +37,7 @@ GLOW_COLOR = (1.0, 0.12, 0.08)
 CAPTURE_SCALE = 0.4
 # Halo: the silhouette spread outwards in rings at these offsets (capture pixels - the capture is
 # smaller than the screen), each ring this strong, so it fades out with distance
-HALO_RINGS = ((1.5, 1.0), (3.0, 0.6), (5.0, 0.3), (7.5, 0.12))
+HALO_RINGS = ((0.8, 1.0), (1.6, 0.55), (2.6, 0.22))
 HALO_DIRECTIONS = 12
 HALO_OPACITY = 0.95
 FILL_OPACITY = 0.3
@@ -644,9 +644,7 @@ def update() -> None:
     tags = live_tags(now)
     widget = weak_get(state.get("widget"))
     if not tags:
-        capture = weak_get(state["capture"])
-        if capture is not None:
-            capture.bCaptureEveryFrame = False
+        state["captured_count"] = 0
         if widget is not None:
             widget.SetVisibility(1)
         return
@@ -654,11 +652,15 @@ def update() -> None:
     if pc is None or not ensure_glow(pc):
         return
     capture = weak_get(state["capture"])
-    if len(tags) != state.get("captured_count"):
+    if len(tags) != state.get("captured_count") or now >= state.get("next_list", 0.0):
+        # (Also now and then - the enemies' attached gear changes)
         state["captured_count"] = len(tags)
+        state["next_list"] = now + 1.0
         update_capture_list()
+    # Captured right here, with the camera as it is now, rather than by the engine at some point
+    # in the frame - otherwise the glow trails a frame or two behind
     follow_camera(pc, capture)
-    capture.bCaptureEveryFrame = True
+    capture.CaptureScene()
     update_mask(pc)
     weak_get(state["widget"]).SetVisibility(3)
     for tag in tags:
