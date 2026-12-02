@@ -36,7 +36,7 @@ ADS_THRESHOLD = 0.8
 
 GLOW_COLOR = (1.0, 0.12, 0.08)
 # The capture renders at this fraction of the screen's resolution
-CAPTURE_SCALE = 0.3
+CAPTURE_SCALE = 0.5
 # The capture is the expensive part - it's only redone every this many frames, with the glow slid
 # to follow the camera in between
 CAPTURE_EVERY = 1
@@ -46,8 +46,12 @@ HALO_RINGS = ((0.6, 1.0), (1.2, 0.55), (2.0, 0.22))
 HALO_DIRECTIONS = 8
 HALO_OPACITY = 0.95
 FILL_OPACITY = 0.3
+# The fast glow adds its rings up, so each is much weaker: solid right at the edge, then a quick
+# fade, for a thin soft outline
+FAST_HALO_RINGS = ((0.75, 0.3), (1.5, 0.12), (2.25, 0.05))
+FAST_HALO_OPACITY = 0.85
 # The fast glow's fill (drawn by a material, which comes out stronger for the same value)
-FAST_FILL_OPACITY = 0.14
+FAST_FILL_OPACITY = 0.07
 CAPTURE_FLAGS_OFF = (
     "Lighting",
     "GlobalIllumination",
@@ -442,7 +446,7 @@ def ensure_glow(pc: UObject) -> bool:
     # (the capture itself can be a frame newer, which made the halo slip off the silhouette)
     fill_copy = first(krl.CreateRenderTarget2D(pawn, w, h, 2, color(0, 0, 0, 0), False, False))
     fill_mat = make_shape_material(pc, fill_copy, FAST_FILL_OPACITY) if fill_copy is not None else None
-    halo_mat = make_shape_material(pc, spread, HALO_OPACITY)
+    halo_mat = make_shape_material(pc, spread, FAST_HALO_OPACITY)
     # Black silhouette, drawn over white: gives a texture that's white everywhere except where the
     # enemies are - used to cut them out of the halo
     cutout_mat = make_shape_material(pc, fill_copy, 1.0, (0.0, 0.0, 0.0)) if fill_copy is not None else None
@@ -682,7 +686,12 @@ class Draws:
         # For the fast halo (additive): each ring adds its strength of brightness, then the result
         # is multiplied by the cutout (white except where the enemies are)
         self.black = color(0, 0, 0, 0)
-        self.spread_add = [(offset, color(s.A, s.A, s.A, 1.0)) for offset, s in self.spread]
+        self.spread_add: list[tuple[WrappedStruct, WrappedStruct]] = []
+        for radius, strength in FAST_HALO_RINGS:
+            for i in range(HALO_DIRECTIONS):
+                a = 2 * math.pi * (i + 0.5 * (radius > FAST_HALO_RINGS[0][0])) / HALO_DIRECTIONS
+                offset = vec(math.cos(a) * radius, math.sin(a) * radius)
+                self.spread_add.append((offset, color(strength, strength, strength, 1.0)))
 
 
 def draw_to(
