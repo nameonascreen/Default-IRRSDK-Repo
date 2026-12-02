@@ -438,7 +438,11 @@ def ensure_glow(pc: UObject) -> bool:
     # a shape on the HUD. The full-quality capture is the fallback if that material's missing.
     fill_mat = make_shape_material(pc, target, FILL_OPACITY)
     halo_mat = make_shape_material(pc, spread, HALO_OPACITY)
-    fast = fill_mat is not None and halo_mat is not None
+    # Black silhouette, drawn over white: gives a texture that's white everywhere except where the
+    # enemies are - used to cut them out of the halo
+    cutout_mat = make_shape_material(pc, target, 1.0, (0.0, 0.0, 0.0))
+    cutout = first(krl.CreateRenderTarget2D(pawn, w, h, 2, color(1, 1, 1, 1), False, False))
+    fast = fill_mat is not None and halo_mat is not None and cutout_mat is not None and cutout is not None
     if fast:
         try:
             capture.CaptureSource = 5
@@ -464,11 +468,13 @@ def ensure_glow(pc: UObject) -> bool:
     state["spread"] = WeakPointer(spread)
     state["halo"] = WeakPointer(halo)
     state["fast"] = fast
+    state["cutout"] = WeakPointer(cutout) if cutout is not None else None
+    state["cutout_mat"] = WeakPointer(cutout_mat) if cutout_mat is not None else None
     state["mask_size"] = (w, h)
     state["draws"] = Draws(w, h)
     update_capture_list()
 
-    widget = make_widget(pc, fill_mat or mask, halo_mat or halo, [mask, halo])
+    widget = make_widget(pc, fill_mat or mask, halo_mat or halo, [mask, halo, cutout, cutout_mat])
     if widget is None:
         return False
     state["widget"] = WeakPointer(widget)
@@ -556,7 +562,12 @@ def make_widget(_pc: UObject, mask: UObject, halo: UObject, extra: list[UObject 
 CONVERTER = "/Game/ThirdParty/GenericRadialMenus/Materials/M_RadialMenu_Inst.M_RadialMenu_Inst"
 
 
-def make_shape_material(pc: UObject, texture: UObject, opacity: float) -> UObject | None:
+def make_shape_material(
+    pc: UObject,
+    texture: UObject,
+    opacity: float,
+    rgb: tuple[float, float, float] = GLOW_COLOR,
+) -> UObject | None:
     """
     A HUD material (the game's radial menu one) that uses a texture's brightness as its opacity:
     fed a picture that's bright where the enemies are and black elsewhere, it draws them as a
@@ -568,7 +579,7 @@ def make_shape_material(pc: UObject, texture: UObject, opacity: float) -> UObjec
     try:
         klib = unrealsdk.find_class("KismetMaterialLibrary").ClassDefaultObject
         mid = klib.CreateDynamicMaterialInstance(pc, base, "None", 0)
-        glow = color(*GLOW_COLOR)
+        glow = color(*rgb)
         for name in ("InnerRingColor", "OuterRingColor", "RingMainColor", "UnhighlightColor"):
             mid.SetVectorParameterValue(name, glow)
         # (The same settings that drew a clean silhouette in testing)
@@ -595,7 +606,7 @@ def destroy_glow() -> None:
             capture.K2_DestroyComponent(capture)
         except Exception:  # noqa: BLE001
             pass
-    for key in ("widget", "widget_parent", "capture", "target", "mask", "spread", "halo", "icon_layer"):
+    for key in ("widget", "widget_parent", "capture", "target", "mask", "spread", "halo", "icon_layer", "cutout", "cutout_mat"):
         state[key] = None
     state["glow_images"] = []
     state.pop("captured_rot", None)
@@ -662,10 +673,9 @@ class Draws:
                 a = 2 * math.pi * (i + 0.5 * (radius > HALO_RINGS[0][0])) / HALO_DIRECTIONS
                 self.spread.append((vec(math.cos(a) * radius, math.sin(a) * radius), color(1, 1, 1, strength)))
         self.krl = unrealsdk.find_class("KismetRenderingLibrary").ClassDefaultObject
-        # For the fast halo (additive): each ring adds its strength of brightness, then the
-        # silhouette itself is taken away again with a negative tint
+        # For the fast halo (additive): each ring adds its strength of brightness, then the result
+        # is multiplied by the cutout (white except where the enemies are)
         self.black = color(0, 0, 0, 0)
-        self.subtract = color(-1.0, -1.0, -1.0, 1.0)
         self.spread_add = [(offset, color(s.A, s.A, s.A, 1.0)) for offset, s in self.spread]
 
 
@@ -675,6 +685,7 @@ def draw_to(
     draws: list[tuple[UObject, WrappedStruct, WrappedStruct]],
     clear: WrappedStruct | None = None,
     blend: int = 6,
+    then: list[tuple[UObject, WrappedStruct, WrappedStruct, int]] | None = None,
 ) -> None:
     """
     Clears a render target (white, alpha 1) and draws textures onto it with "alpha holdout"
@@ -694,6 +705,8 @@ def draw_to(
     draw = canvas.K2_DrawTexture
     for texture, offset, strength in draws:
         draw(texture, offset, cache.size, cache.zero, cache.one, strength, blend, 0.0, cache.pivot)
+    for texture, offset, strength, mode in then or []:
+        draw(texture, offset, cache.size, cache.zero, cache.one, strength, mode, 0.0, cache.pivot)
     krl.EndDrawCanvasToRenderTarget(pc, context)
     stats["draws"] += 1
 
@@ -715,9 +728,15 @@ def update_mask(pc: UObject) -> None:
     cache: Draws = state["draws"]
     if state.get("fast"):
         # The fill shows the capture directly. For the halo: the capture spread outwards (added up
-        # at offsets), minus the capture itself - brightness only, no alpha needed
-        draw_to(pc, spread, [(target, offset, strength) for offset, strength in cache.spread_add]
-                + [(target, cache.zero, cache.subtract)], clear=cache.black, blend=3)
+        # at offsets), then multiplied by the cutout to remove the enemies themselves
+        cutout, cutout_mat = weak_get(state.get("cutout")), weak_get(state.get("cutout_mat"))
+        if cutout is None or cutout_mat is None:
+            destroy_glow()
+            return
+        cache.krl.ClearRenderTarget2D(pc, cutout, cache.clear)
+        cache.krl.DrawMaterialToRenderTarget(pc, cutout, cutout_mat)
+        draw_to(pc, spread, [(target, offset, strength) for offset, strength in cache.spread_add],
+                clear=cache.black, blend=3, then=[(cutout, cache.zero, cache.full, 4)])
         return
     draw_to(pc, mask, [(target, cache.zero, cache.full)])
     draw_to(pc, spread, [(mask, offset, strength) for offset, strength in cache.spread])
