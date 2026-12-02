@@ -33,7 +33,11 @@ from unrealsdk.unreal import UObject, WeakPointer
 LOG = "[Detection Markers]"
 
 TRACKER_CLASS = "IRRAITargetTracker"
-BEHAVIOR_CLASS = "IRRAIBehaviorComponent"
+EXTRA_CLASSES = {
+    "behavior": "IRRAIBehaviorComponent",
+    "search": "IRRAISearchComponent",
+    "data": "IRRAIDataComponent",
+}
 MARKER_PKG = "/Game/Blueprints/InteractionSystem/Widgets/W_InteractionTargetMarker"
 MARKER_CLASS = MARKER_PKG + ".W_InteractionTargetMarker_C"
 
@@ -47,13 +51,11 @@ MARKER_SIZE = 40.0
 MAX_TRACKED = 24
 # How quickly the shown fill catches up with the real one (fraction of the gap closed per second)
 FILL_EASE = 8.0
-# You're in combat while an enemy has had eyes on you this recently
-COMBAT_GRACE = 8.0
-# How long no enemy has to be after you before you count as hidden again
-CALM_TIME = 3.0
-HOSTILITY_INTERVAL = 0.5
-# Fallback (if enemies' behaviour can't be read): no enemy has sensed you for this long
-FORGET_TIME = 20.0
+# How often enemies' behaviour is read for the status
+EVALUATE_INTERVAL = 0.25
+# An enemy after you counts as fighting (rather than searching) if it saw you, shot at you or got
+# shot by you this recently
+EVENT_WINDOW = 3.0
 ENEMY_REFRESH = 2.0
 CONTROLLER_RESCAN = 15.0
 
@@ -88,19 +90,22 @@ show_status = BoolOption(
     "Show Status Text",
     True,
     description=(
-        "Shows your detection status above the health bar: [IN COMBAT] while enemies have had eyes on "
-        "you in the last few seconds, [SEARCHING] while any is still after you, and [HIDDEN] once "
-        "they've all given up."
+        "Shows your detection status above the health bar: [IN COMBAT] while an enemy is fighting you, "
+        "[SEARCHING] while enemies are hunting for you, and [HIDDEN] when none are after you. "
+        "Detection meters only show while you're hidden."
     ),
 )
 
 
 class Enemy:
-    def __init__(self, pawn: UObject, tracker: UObject, behavior: UObject | None) -> None:
+    def __init__(self, pawn: UObject, tracker: UObject, extra: dict[str, UObject | None]) -> None:
         self.pawn = WeakPointer(pawn)
         self.tracker = WeakPointer(tracker)
-        # Knows whether the enemy is at peace, and who it's after
-        self.behavior = WeakPointer(behavior) if behavior is not None else None
+        # Whether the enemy is at peace and who it's after / whether it's searching / when it last
+        # fired
+        self.behavior = WeakPointer(extra["behavior"]) if extra.get("behavior") else None
+        self.search = WeakPointer(extra["search"]) if extra.get("search") else None
+        self.data = WeakPointer(extra["data"]) if extra.get("data") else None
         self.comp: WeakPointer | None = None
         self.widget: WeakPointer | None = None
         self.shown = False
@@ -119,11 +124,9 @@ state: dict[str, Any] = {
     # Set once any enemy has fully detected you - no meters until they've all lost track of you
     "alerted": False,
     "last_sensed": 0.0,
-    # When an enemy last had eyes on you (in combat while recent)
-    "last_seen": -1e9,
-    # Whether any enemy is after you (None if it can't be told), and when one last was
-    "hostile": None,
-    "last_hostile": -1e9,
+    # What the enemies are doing about you: "hidden", "searching" or "combat"
+    "status": "hidden",
+    "next_evaluate": 0.0,
 }
 alive = [0]
 
@@ -312,18 +315,8 @@ STATUS_STYLES = {
 status: dict[str, Any] = {"labels": [], "next_search": 0.0, "shown": None}
 
 
-def current_status(now: float) -> str:
-    """
-    In combat while enemies have seen you recently, searching while any is still after you,
-    hidden once they've all given up.
-    """
-    if now - state.get("last_seen", -1e9) < COMBAT_GRACE:
-        return "combat"
-    if state.get("hostile") is None:
-        return "searching" if state["alerted"] else "hidden"
-    if state["hostile"] or now - state.get("last_hostile", -1e9) < CALM_TIME:
-        return "searching"
-    return "hidden"
+def current_status(_now: float) -> str:
+    return state["status"]
 
 
 def insert_child(panel: UObject, index: int, child: UObject) -> UObject:
@@ -455,7 +448,7 @@ def remove_status() -> None:
 def refresh_enemies(player: UObject) -> None:
     """Finds the enemies near enough to matter. Searching every object is slow - done rarely."""
     tracker_cls = unrealsdk.find_class(TRACKER_CLASS)
-    behavior_cls = unrealsdk.find_class(BEHAVIOR_CLASS)
+    extra_classes = {key: unrealsdk.find_class(name) for key, name in EXTRA_CLASSES.items()}
     now = time.monotonic()
     controllers = [c for c in (w() for w in state.get("controllers", [])) if c is not None]
     if now >= state.get("next_scan", 0.0) or not controllers:
@@ -465,7 +458,7 @@ def refresh_enemies(player: UObject) -> None:
             c for c in unrealsdk.find_all("AIController", exact=False) if not c.Name.startswith("Default__")
         ]
         state["controllers"] = [WeakPointer(c) for c in controllers]
-    found: list[tuple[float, UObject, UObject, UObject | None]] = []
+    found: list[tuple[float, UObject, UObject, dict[str, UObject | None]]] = []
     limit = max_distance.value * 1.5
     for ctrl in controllers:
         pawn = ctrl.Pawn
@@ -481,10 +474,11 @@ def refresh_enemies(player: UObject) -> None:
         if not trackers:
             trackers = list(ctrl.K2_GetComponentsByClass(tracker_cls))
         if trackers:
-            behaviors = list(pawn.K2_GetComponentsByClass(behavior_cls)) or list(
-                ctrl.K2_GetComponentsByClass(behavior_cls),
-            )
-            found.append((d, pawn, trackers[0], behaviors[0] if behaviors else None))
+            extra: dict[str, UObject | None] = {}
+            for key, cls in extra_classes.items():
+                comps = list(pawn.K2_GetComponentsByClass(cls)) or list(ctrl.K2_GetComponentsByClass(cls))
+                extra[key] = comps[0] if comps else None
+            found.append((d, pawn, trackers[0], extra))
     found.sort(key=lambda t: t[0])
     if len(found) != state.get("last_count"):
         state["last_count"] = len(found)
@@ -492,11 +486,11 @@ def refresh_enemies(player: UObject) -> None:
 
     enemies: dict[str, Enemy] = state["enemies"]
     keep = set()
-    for _, pawn, tracker, behavior in found[:MAX_TRACKED]:
+    for _, pawn, tracker, extra in found[:MAX_TRACKED]:
         key = pawn._path_name()
         keep.add(key)
         if key not in enemies:
-            enemies[key] = Enemy(pawn, tracker, behavior)
+            enemies[key] = Enemy(pawn, tracker, extra)
     for key in list(enemies):
         if key not in keep:
             enemy = enemies.pop(key)
@@ -517,14 +511,10 @@ def update_enemy(enemy: Enemy, player: UObject, now: float, dt: float) -> None:
         perception = target.TargetData.SenseState.Perception
         gain, visible = perception.GainValue, perception.bVisible
     spotted = visible or gain >= SPOTTED_GAIN
-    if gain >= MIN_GAIN or visible:
-        state["last_sensed"] = now
-    if spotted:
-        state["last_seen"] = now
 
-    if state["alerted"]:
-        # You've been detected - the enemy that did it keeps its red marker for a moment, and
-        # nobody gets a meter until they've all lost track of you
+    if state["status"] != "hidden" or state["alerted"]:
+        # Enemies are fighting or hunting you - the enemy that just detected you keeps its red
+        # marker for a moment, and nobody gets a meter
         if enemy.detected_at is not None and now - enemy.detected_at < detected_hold.value:
             show_marker(enemy, pawn, 1.0, True)
         else:
@@ -557,6 +547,7 @@ def update_enemy(enemy: Enemy, player: UObject, now: float, dt: float) -> None:
 def raise_alert(now: float, detector: Enemy | None) -> None:
     """You've been detected. Every other meter goes away."""
     state["alerted"] = True
+    state["status"] = "combat"
     state["last_sensed"] = now
     for other in state["enemies"].values():
         if other is detector:
@@ -568,53 +559,94 @@ def raise_alert(now: float, detector: Enemy | None) -> None:
             hide_marker(other)
 
 
-def update_hostility(now: float, player: UObject) -> None:
-    """
-    Whether any enemy is after you: not at peace, with you as its target. Checked a couple of
-    times a second. None if it can't be told (no behaviour components).
-    """
-    if now < state.get("next_hostility", 0.0):
-        return
-    state["next_hostility"] = now + HOSTILITY_INTERVAL
-    player_path = player._path_name()
-    known = False
-    hostile = False
-    for enemy in state["enemies"].values():
-        behavior = weak_get(enemy.behavior)
-        pawn = weak_get(enemy.pawn)
-        if behavior is None or pawn is None or pawn.Controller is None:
-            continue
-        known = True
+def recent(target: UObject, func: str, window: float) -> bool:
+    """Asks an enemy's target data whether something (seen you, been shot at by you...) happened
+    within the last few seconds."""
+    try:
+        result = getattr(target, func)(window)
+    except Exception:  # noqa: BLE001
         try:
-            if behavior.bIsAtPeace:
-                continue
-            target = behavior.ActiveBehaviour.TargetPawn
-            if target is not None and target._path_name() == player_path:
-                hostile = True
-                break
+            result = getattr(target, func)()
         except Exception:  # noqa: BLE001
-            pass
-    state["hostile"] = hostile if known else None
-    if hostile:
-        state["last_hostile"] = now
+            return False
+    if isinstance(result, tuple):
+        happened, since = result[0], result[1]
+        return bool(happened) and since <= window
+    return bool(result)
 
 
-def check_alert(now: float) -> None:
+def evaluate_enemies(now: float, player: UObject) -> None:
     """
-    The alert ends once no enemy is after you any more (or, if that can't be told, once none has
-    sensed you for a while).
+    Works out what the enemies are doing about you, a few times a second:
+    - in combat: an enemy after you can see you, or has seen you, shot at you, been shot by you,
+      or fired, in the last few seconds
+    - searching: an enemy is still after you (not at peace, you're its target) or searching for
+      you, but isn't fighting
+    - hidden: no enemy is after you
     """
-    if not state["alerted"]:
+    if now < state.get("next_evaluate", 0.0):
         return
-    if state.get("hostile") is None:
-        over = now - state["last_sensed"] > FORGET_TIME
-    else:
-        over = now - state.get("last_hostile", 0.0) > CALM_TIME and now - state["last_sensed"] > CALM_TIME
-    if over:
+    state["next_evaluate"] = now + EVALUATE_INTERVAL
+    try:
+        world_time = unrealsdk.find_class("GameplayStatics").ClassDefaultObject.GetTimeSeconds(player)
+    except Exception:  # noqa: BLE001
+        world_time = None
+
+    combat = searching = 0
+    for enemy in state["enemies"].values():
+        pawn = weak_get(enemy.pawn)
+        tracker = weak_get(enemy.tracker)
+        if pawn is None or tracker is None or pawn.Controller is None:
+            continue
+        try:
+            target = tracker.GetTarget(player)
+            if target is None:
+                continue
+            perception = target.TargetData.SenseState.Perception
+            sees = perception.bVisible or perception.GainValue >= SPOTTED_GAIN
+
+            behavior = weak_get(enemy.behavior)
+            after_you = False
+            if behavior is not None and not behavior.bIsAtPeace:
+                after_you = bool(target.IsCurrentTarget())
+            search = weak_get(enemy.search)
+            is_searching = False
+            if search is not None and search.bSearchActive:
+                is_searching = any(same(t, target) for t in search.ActiveSearchTargets)
+            if not (sees or after_you or is_searching):
+                continue
+
+            fired = False
+            data = weak_get(enemy.data)
+            if data is not None and world_time is not None and after_you:
+                fired = world_time - data.AIData.LastGunfireTime < EVENT_WINDOW
+            fighting = (
+                sees
+                or fired
+                or recent(target, "GetTargetSeen", EVENT_WINDOW)
+                or recent(target, "GetHasTargetShotAtMe", EVENT_WINDOW)
+                or recent(target, "GetHasTargetDamageMe", EVENT_WINDOW)
+            )
+            if fighting and not (is_searching and not sees):
+                combat += 1
+            else:
+                searching += 1
+        except Exception:  # noqa: BLE001
+            continue
+
+    new = "combat" if combat else ("searching" if searching else "hidden")
+    if new != state["status"]:
+        logging.misc(f"{LOG} Status {state['status']} -> {new} ({combat} fighting, {searching} hunting)")
+    state["status"] = new
+    if new == "hidden":
         state["alerted"] = False
-        for enemy in state["enemies"].values():
-            enemy.display = 0.0
-            enemy.detected_at = None
+
+
+def same(a: UObject | None, b: UObject | None) -> bool:
+    try:
+        return a is not None and b is not None and a._path_name() == b._path_name()
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def show_marker(enemy: Enemy, pawn: UObject, fill: float, detected: bool) -> None:
@@ -636,16 +668,16 @@ def update(dt: float) -> None:
             state["enemies"] = {}
             state["controllers"] = []
         state["alerted"] = False
+        state["status"] = "hidden"
         return
     now = time.monotonic()
     if now >= state["next_refresh"]:
         state["next_refresh"] = now + ENEMY_REFRESH
         refresh_enemies(player)
     try:
-        update_hostility(now, player)
+        evaluate_enemies(now, player)
     except Exception:  # noqa: BLE001
         traceback.print_exc()
-    check_alert(now)
     try:
         update_status(now)
     except Exception:  # noqa: BLE001
@@ -697,8 +729,8 @@ def on_disable() -> None:
     state["player"] = None
     state["controllers"] = []
     state["alerted"] = False
-    state["hostile"] = None
-    state["last_seen"] = state["last_hostile"] = -1e9
+    state["status"] = "hidden"
+    state["next_evaluate"] = 0.0
     remove_status()
 
 
