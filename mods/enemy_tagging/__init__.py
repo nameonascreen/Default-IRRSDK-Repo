@@ -1,6 +1,6 @@
 """
-Enemy Tagging - aim at an enemy with the binoculars and press the attachments button (the one that
-fires their laser rangefinder) to tag them. Tagged enemies glow red, through walls, and show their
+Enemy Tagging - aim at an enemy with the binoculars and press the attachments button (the mouse
+thumb button by default, rebindable) to tag them. Tagged enemies glow red, through walls, and show their
 faction's icon above their head, until the tag runs out.
 
 The glow is done in screen space, the way Left 4 Dead does it, since the game can't compile new
@@ -20,25 +20,16 @@ from typing import Any
 
 import unrealsdk
 from keybinds.keybinds import run_on_game_thread
-from mods_base import SpinnerOption, build_mod, hook
+from mods_base import SpinnerOption, build_mod, keybind
 from unrealsdk import logging
-from unrealsdk.hooks import Type
-from unrealsdk.unreal import BoundFunction, UObject, WeakPointer, WrappedStruct
+from unrealsdk.unreal import UObject, WeakPointer, WrappedStruct
 
 LOG = "[Enemy Tagging]"
-
-BINOCULARS = "/Game/Blueprints/InventorySystem/Items/Gadgets/Binoculars/M1050_LRF_Binoculars/BP_M1050_LRF_Binoculars"
-# Runs whenever the binoculars' laser rangefinder is switched (the attachments button)
-LASER_EVENT = (
-    f"{BINOCULARS}.BP_M1050_LRF_Binoculars_C:"
-    "BndEvt__BP_M1050_LRF_Binoculars_Laser_A_K2Node_ComponentBoundEvent_0_OnTacticalDeviceStateUpdated__DelegateSignature"
-)
 
 # How close to the crosshair an enemy has to be: an angle, or this many metres at their distance
 AIM_ANGLE = 2.0
 AIM_RADIUS = 1.2
 MAX_RANGE = 1500.0  # m
-# The laser event can fire twice for one press (on, then off)
 PRESS_DEBOUNCE = 0.4
 
 GLOW_COLOR = (1.0, 0.12, 0.08)
@@ -288,12 +279,33 @@ def try_tag() -> None:
         report("Couldn't tag an enemy")
 
 
-# The attachments button switches the binoculars' laser rangefinder, which runs this
-@hook(LASER_EVENT, Type.POST)
-def on_laser(_obj: UObject, _args: WrappedStruct, _ret: Any, _func: BoundFunction) -> None:
-    # (Only the player uses binoculars - and the binoculars' owner isn't the player's pawn, so
-    # there's nothing useful to check here)
-    try_tag()
+def holding_binoculars() -> bool:
+    """Whether the player has the binoculars out (they're only drawn while held)."""
+    pc = find_controller()
+    for binoculars in unrealsdk.find_all("BP_M1050_LRF_Binoculars_C", exact=False):
+        if binoculars.Name.startswith("Default__"):
+            continue
+        try:
+            if binoculars.WasRecentlyRendered(0.25) and (pc is None or binoculars.GetDistanceTo(pc.Pawn) < 300):
+                return True
+        except Exception:  # noqa: BLE001
+            return True
+    return False
+
+
+# The game's own events for the attachments button don't fire reliably for the binoculars, so the
+# key is watched directly - set it to whatever the attachments button is bound to
+@keybind(
+    "Tag Enemy",
+    "ThumbMouseButton",
+    description=(
+        "With the binoculars out, tags the enemy you're aiming at. Defaults to the game's "
+        "attachments button (the back thumb button on the mouse) - change it if you've rebound that."
+    ),
+)
+def tag_key() -> None:
+    if holding_binoculars():
+        try_tag()
 
 
 def live_tags(now: float) -> list[Tag]:
