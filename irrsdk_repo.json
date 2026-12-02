@@ -16,12 +16,12 @@
     {
       "id": "enemy_tagging",
       "name": "Enemy Tagging",
-      "version": "1.0.14",
+      "version": "1.0.15",
       "author": "Claude, screen names",
       "description": "Tag enemies by aiming at them with binoculars and pressing the attachments button. Tagged enemies glow red through walls and show their faction above their head.",
       "download": "dist/enemy_tagging.sdkmod",
-      "sha256": "6f26818d5f1330e32d239c8bec44e120f4aeb11fb8430e705512f7ea67121871",
-      "size": 9544
+      "sha256": "1bb2dd57d282a99600bb2a4b8cc4a3f563adf3d80c385ce41371158ae80e128a",
+      "size": 10102
     },
     {
       "id": "enhanced_actions",

@@ -37,6 +37,9 @@ ADS_THRESHOLD = 0.8
 GLOW_COLOR = (1.0, 0.12, 0.08)
 # The capture renders at this fraction of the screen's resolution
 CAPTURE_SCALE = 0.3
+# The capture is the expensive part - it's only redone every this many frames, with the glow slid
+# to follow the camera in between
+CAPTURE_EVERY = 2
 # Halo: the silhouette spread outwards in rings at these offsets (capture pixels - the capture is
 # smaller than the screen), each ring this strong, so it fades out with distance
 HALO_RINGS = ((0.6, 1.0), (1.2, 0.55), (2.0, 0.22))
@@ -496,8 +499,11 @@ def make_widget(_pc: UObject, mask: UObject, halo: UObject) -> UObject | None:
         Maximum=unrealsdk.make_struct("Vector2D", X=1.0, Y=1.0),
     )
 
+    glow_images: list[WeakPointer] = []
+
     def add_layer(texture: UObject, opacity: float) -> None:
         image = unrealsdk.construct_object("Image", tree)
+        glow_images.append(WeakPointer(image))
         image.SetBrushResourceObject(texture)
         image.SetColorAndOpacity(color(*GLOW_COLOR, opacity))
         image.SetVisibility(3)
@@ -519,6 +525,7 @@ def make_widget(_pc: UObject, mask: UObject, halo: UObject) -> UObject | None:
     icon_slot.SetAnchors(full)
     icon_slot.SetOffsets(unrealsdk.make_struct("Margin", Left=0.0, Top=0.0, Right=0.0, Bottom=0.0))
     state["icon_layer"] = WeakPointer(icons)
+    state["glow_images"] = glow_images
     state["widget_parent"] = WeakPointer(content)
     return canvas
 
@@ -539,6 +546,8 @@ def destroy_glow() -> None:
             pass
     for key in ("widget", "widget_parent", "capture", "target", "mask", "spread", "halo", "icon_layer"):
         state[key] = None
+    state["glow_images"] = []
+    state.pop("captured_rot", None)
     for tag in state["tags"].values():
         tag.icon_widget = None
 
@@ -720,6 +729,36 @@ def tick(generation: int) -> None:
         run_on_game_thread(lambda: tick(generation))
 
 
+def shift_glow(offset: WrappedStruct) -> None:
+    for weak in state.get("glow_images", []):
+        image = weak()
+        if image is not None:
+            image.SetRenderTranslation(offset)
+
+
+def turn_offset(pc: UObject) -> WrappedStruct:
+    """How far (in HUD units) the last capture has to move to line up with where the camera's
+    looking now."""
+    pitch0, yaw0, fov0 = state["captured_rot"]
+    rot = pc.PlayerCameraManager.GetCameraRotation()
+    dyaw = (rot.Yaw - yaw0 + 180.0) % 360.0 - 180.0
+    dpitch = rot.Pitch - pitch0
+    # The HUD's units are screen pixels divided by the UI scale
+    vx, _ = viewport_size(pc)
+    try:
+        scale = unrealsdk.find_class("WidgetLayoutLibrary").ClassDefaultObject.GetViewportScale(pc)
+        scale = scale[0] if isinstance(scale, tuple) else scale
+    except Exception:  # noqa: BLE001
+        scale = 1.0
+    w = vx / (scale or 1.0)
+    focal = (w / 2) / math.tan(math.radians(fov0) / 2)
+    return unrealsdk.make_struct(
+        "Vector2D",
+        X=-math.tan(math.radians(dyaw)) * focal,
+        Y=math.tan(math.radians(dpitch)) * focal,
+    )
+
+
 def any_in_view(pc: UObject, tags: list[Tag]) -> bool:
     """Whether any tagged enemy is roughly in front of the camera (generously - part of them may
     be on screen even when their middle isn't)."""
@@ -763,13 +802,23 @@ def update() -> None:
         # Nothing to draw - skip the capture (the expensive part) entirely
         weak_get(state["widget"]).SetVisibility(1)
         return
-    # Captured right here, with the camera as it is now, rather than by the engine at some point
-    # in the frame - otherwise the glow trails a frame or two behind
-    follow_camera(pc, capture)
-    capture.CaptureScene()
-    stats["captures"] += 1
-    update_mask(pc)
-    weak_get(state["widget"]).SetVisibility(3)
+    layer = weak_get(state["widget"])
+    state["frame"] = state.get("frame", 0) + 1
+    if state["frame"] % CAPTURE_EVERY == 0 or "captured_rot" not in state:
+        # Captured right here, with the camera as it is now, rather than by the engine at some
+        # point in the frame - otherwise the glow trails a frame or two behind
+        follow_camera(pc, capture)
+        capture.CaptureScene()
+        stats["captures"] += 1
+        update_mask(pc)
+        cam = pc.PlayerCameraManager
+        rot = cam.GetCameraRotation()
+        state["captured_rot"] = (rot.Pitch, rot.Yaw, cam.GetFOVAngle())
+        shift_glow(unrealsdk.make_struct("Vector2D", X=0.0, Y=0.0))
+    else:
+        # In between captures, slide the last one to follow the camera's turning
+        shift_glow(turn_offset(pc))
+    layer.SetVisibility(3)
     for tag in tags:
         update_icon(pc, tag)
 
