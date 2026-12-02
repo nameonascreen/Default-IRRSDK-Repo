@@ -43,11 +43,43 @@ PRESS_DEBOUNCE = 0.4
 
 GLOW_COLOR = (1.0, 0.12, 0.08)
 # The capture renders at this fraction of the screen's resolution
-CAPTURE_SCALE = 0.5
+CAPTURE_SCALE = 0.4
 # Halo: rings of copies at these offsets (screen pixels), each this bright
-HALO_RINGS = ((1.5, 0.06), (3.5, 0.04), (6.0, 0.02))
+HALO_RINGS = ((2.0, 0.07), (5.0, 0.035))
 HALO_DIRECTIONS = 8
 FILL_INTENSITY = 0.12
+CAPTURE_FLAGS_OFF = (
+    "Lighting",
+    "GlobalIllumination",
+    "LumenGlobalIllumination",
+    "LumenReflections",
+    "DynamicShadows",
+    "ContactShadows",
+    "CapsuleShadows",
+    "AmbientOcclusion",
+    "DistanceFieldAO",
+    "ScreenSpaceAO",
+    "ScreenSpaceReflections",
+    "ReflectionEnvironment",
+    "SkyLighting",
+    "Atmosphere",
+    "Fog",
+    "VolumetricFog",
+    "Cloud",
+    "PostProcessing",
+    "Bloom",
+    "MotionBlur",
+    "EyeAdaptation",
+    "AntiAliasing",
+    "TemporalAA",
+    "Translucency",
+    "Particles",
+    "Decals",
+    "Grain",
+    "LensFlares",
+    "Lumen",
+    "Nanite",
+)
 
 ICON_SIZE = 30.0
 ICON_HEIGHT = 105.0  # cm above the enemy's middle
@@ -120,11 +152,15 @@ def color(r: float, g: float, b: float, a: float = 1.0) -> WrappedStruct:
 
 
 def find_controller() -> UObject | None:
+    cached = weak_get(state.get("pc"))
+    if cached is not None and cached.Pawn is not None:
+        return cached
     for pc in unrealsdk.find_all("PlayerController", exact=False):
         if pc.Name.startswith("Default__"):
             continue
         try:
             if pc.IsLocalController() and pc.Pawn is not None:
+                state["pc"] = WeakPointer(pc)
                 return pc
         except Exception:  # noqa: BLE001
             pass
@@ -209,9 +245,12 @@ def in_sight(pc: UObject, origin: Any, pawn: UObject) -> bool:
         info = next((v for v in result[1:] if hasattr(v, "bBlockingHit")), None)
         if not hit or info is None:
             return True
-        actor = info.HitObjectHandle.Actor if hasattr(info, "HitObjectHandle") else None
-        if actor is None:
-            actor = getattr(info, "Actor", None)
+        actor = None
+        try:
+            component = info.Component
+            actor = component.GetOwner() if component is not None else None
+        except Exception:  # noqa: BLE001
+            pass
         if actor is not None and (actor == pawn or actor.GetOwner() == pawn or actor.GetAttachParentActor() == pawn):
             return True
         # Hit something just in front of them (their gear, a bush they're standing in)
@@ -346,6 +385,12 @@ def ensure_glow(pc: UObject) -> bool:
     capture.bCaptureEveryFrame = False
     capture.bCaptureOnMovement = False
     capture.bAlwaysPersistRenderingState = True
+    # Only the silhouette matters - skip lighting, shadows, GI, post processing and the rest, which
+    # would otherwise make the capture cost nearly as much as the main view
+    flags = []
+    for name in CAPTURE_FLAGS_OFF:
+        flags.append(unrealsdk.make_struct("EngineShowFlagsSetting", ShowFlagName=name, Enabled=False))
+    capture.ShowFlagSettings = flags
     state["capture"] = WeakPointer(capture)
     state["target"] = WeakPointer(target)
     state["mask"] = WeakPointer(mask)
@@ -495,7 +540,12 @@ def update_mask(pc: UObject) -> None:
         unrealsdk.make_struct("Vector2D", X=0.5, Y=0.5),
     )
     context = next(
-        (v for v in (result if isinstance(result, tuple) else ()) if isinstance(v, WrappedStruct)), None,
+        (
+            v
+            for v in (result if isinstance(result, tuple) else ())
+            if isinstance(v, WrappedStruct) and not hasattr(v, "X")
+        ),
+        None,
     )
     krl.EndDrawCanvasToRenderTarget(pc, context if context is not None else unrealsdk.make_struct("DrawToRenderTargetContext"))
 
