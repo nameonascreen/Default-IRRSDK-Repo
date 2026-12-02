@@ -26,9 +26,10 @@ from typing import Any
 
 import unrealsdk
 from keybinds.keybinds import run_on_game_thread
-from mods_base import BoolOption, SliderOption, build_mod
+from mods_base import BoolOption, SliderOption, build_mod, hook
 from unrealsdk import logging
-from unrealsdk.unreal import UObject, WeakPointer
+from unrealsdk.hooks import Type
+from unrealsdk.unreal import BoundFunction, UObject, WeakPointer, WrappedStruct
 
 LOG = "[Detection Markers]"
 
@@ -37,6 +38,7 @@ EXTRA_CLASSES = {
     "behavior": "IRRAIBehaviorComponent",
     "search": "IRRAISearchComponent",
     "data": "IRRAIDataComponent",
+    "aim": "IRRAIAimComponent",
 }
 MARKER_PKG = "/Game/Blueprints/InteractionSystem/Widgets/W_InteractionTargetMarker"
 MARKER_CLASS = MARKER_PKG + ".W_InteractionTargetMarker_C"
@@ -120,6 +122,8 @@ class Enemy:
         self.behavior = WeakPointer(extra["behavior"]) if extra.get("behavior") else None
         self.search = WeakPointer(extra["search"]) if extra.get("search") else None
         self.data = WeakPointer(extra["data"]) if extra.get("data") else None
+        # Knows whether the enemy is shooting right now
+        self.aim = WeakPointer(extra["aim"]) if extra.get("aim") else None
         self.comp: WeakPointer | None = None
         self.widget: WeakPointer | None = None
         self.shown = False
@@ -141,6 +145,8 @@ state: dict[str, Any] = {
     # What the enemies are doing about you: "hidden", "searching" or "combat"
     "status": "hidden",
     "next_evaluate": 0.0,
+    # When an enemy last hit you
+    "last_hit": -1e9,
 }
 alive = [0]
 debug: dict[str, Any] = {"next": 0.0, "errors": {}}
@@ -656,6 +662,9 @@ def evaluate_enemies(now: float, player: UObject) -> None:
             if world_time is not None and not visible:
                 lost_for = world_time - perception.TimeIsVisibleChanged
             shootable = truthy(call(tracker, "HasShootableTarget"))
+            aim = weak_get(enemy.aim)
+            shoot_status = call(aim, "GetShootStatus") if aim is not None else None
+            shooting = is_shooting(shoot_status)
             seen, seen_raw = recent(target, "GetTargetSeen", EVENT_WINDOW)
             shot, shot_raw = recent(target, "GetHasTargetShotAtMe", EVENT_WINDOW)
             hurt, hurt_raw = recent(target, "GetHasTargetDamageMe", EVENT_WINDOW)
@@ -663,7 +672,8 @@ def evaluate_enemies(now: float, player: UObject) -> None:
             fighting = sees or (
                 after_you
                 and (
-                    shootable
+                    shooting
+                    or shootable
                     or (lost_for is not None and 0 <= lost_for < LOST_SIGHT_GRACE)
                     or shot
                     or hurt
@@ -681,7 +691,7 @@ def evaluate_enemies(now: float, player: UObject) -> None:
                     f"  {str(pawn.Name)[-10:]} d={distance_m(pawn, player):.0f} peace={at_peace} "
                     f"cur={current} vis={visible} gain={perception.GainValue:.2f} "
                     f"visT={perception.TimeIsVisibleChanged:.1f} lost={lost_for} "
-                    f"search={is_searching} shootable={shootable} seen={seen_raw} "
+                    f"search={is_searching} shoot={shoot_status} shootable={shootable} seen={seen_raw} "
                     f"shot={shot_raw} hurt={hurt_raw} gunfire={gunfire} "
                     f"-> {'FIGHT' if fighting else ('HUNT' if after_you or is_searching else '-')}",
                 )
@@ -690,6 +700,9 @@ def evaluate_enemies(now: float, player: UObject) -> None:
                 lines.append(f"  error: {ex}")
             continue
 
+    # Getting shot is always combat, whoever's doing it
+    if now - state["last_hit"] < EVENT_WINDOW:
+        combat += 1
     new = "combat" if combat else ("searching" if searching else "hidden")
     if new != state["status"]:
         logging.misc(f"{LOG} Status {state['status']} -> {new} ({combat} fighting, {searching} hunting)")
@@ -703,6 +716,42 @@ def evaluate_enemies(now: float, player: UObject) -> None:
     state["status"] = new
     if new == "hidden":
         state["alerted"] = False
+
+
+def is_shooting(status: Any) -> bool:
+    """Whether an EIRRAIShootStatus means the enemy is mid-burst or between shots of one."""
+    if status is None:
+        return False
+    name = getattr(status, "name", None) or str(status)
+    if "Shooting" in name or "Recovering" in name:
+        return True
+    value = getattr(status, "value", status)
+    return isinstance(value, int) and value in (2, 3)
+
+
+def on_player_hit(args: WrappedStruct) -> None:
+    """You got shot - that's combat, whatever the enemies' perception says."""
+    try:
+        player = find_player()
+        if player is None or not same(args.DamagedActor, player):
+            return
+        instigator = args.InstigatedBy
+        if instigator is not None and same(instigator, player.Controller):
+            return  # self-inflicted
+    except Exception:  # noqa: BLE001
+        return
+    state["last_hit"] = time.monotonic()
+    state["next_evaluate"] = 0.0
+
+
+@hook("/Script/Test_C.HealthComponent:OnTakeBulletDamage", Type.PRE)
+def on_bullet_damage(_obj: UObject, args: WrappedStruct, _ret: Any, _func: BoundFunction) -> None:
+    on_player_hit(args)
+
+
+@hook("/Script/Test_C.HealthComponent:OnTakePointDamage", Type.PRE)
+def on_point_damage(_obj: UObject, args: WrappedStruct, _ret: Any, _func: BoundFunction) -> None:
+    on_player_hit(args)
 
 
 def write_debug_lines(lines: list[str]) -> None:
@@ -806,6 +855,7 @@ def on_disable() -> None:
     state["alerted"] = False
     state["status"] = "hidden"
     state["next_evaluate"] = 0.0
+    state["last_hit"] = -1e9
     remove_status()
 
 
