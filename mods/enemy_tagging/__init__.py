@@ -401,18 +401,37 @@ def ensure_glow(pc: UObject) -> bool:
     if widget is None:
         return False
     state["widget"] = WeakPointer(widget)
+    state["layer_built"] = time.monotonic()
     return True
 
 
+def widget_size(widget: UObject) -> float:
+    """How big a widget is on screen (0 if it isn't being shown at all)."""
+    try:
+        lib = unrealsdk.find_class("SlateBlueprintLibrary").ClassDefaultObject
+        size = lib.GetLocalSize(widget.GetCachedGeometry())
+        size = size[0] if isinstance(size, tuple) else size
+        return size.X * size.Y
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
 def hud_content() -> UObject | None:
-    """The in-game HUD's main overlay (it hides along with the HUD, e.g. in menus)."""
+    """
+    The in-game HUD's main overlay (it hides along with the HUD, e.g. in menus). Old copies of the
+    HUD can linger from previous levels - the one actually on screen is the one with a size.
+    """
+    best: tuple[float, UObject] | None = None
     for bars in unrealsdk.find_all("W_StaminaAndHealthBars_C", exact=False):
         if bars.Name.startswith("Default__"):
             continue
         content = bars.GetParent()
-        if content is not None and hasattr(content, "AddChildToOverlay"):
-            return content
-    return None
+        if content is None or not hasattr(content, "AddChildToOverlay"):
+            continue
+        size = widget_size(content)
+        if best is None or size > best[0]:
+            best = (size, content)
+    return best[1] if best is not None and best[0] > 0 else None
 
 
 def make_widget(_pc: UObject, mask: UObject) -> UObject | None:
@@ -636,6 +655,14 @@ def update() -> None:
     pc = find_controller()
     if pc is None or not ensure_glow(pc):
         return
+    if now >= state.get("next_layer_check", 0.0):
+        # Rebuild the HUD layer if it ended up on a HUD that isn't on screen
+        state["next_layer_check"] = now + 2.0
+        layer = weak_get(state.get("widget"))
+        if layer is not None and widget_size(layer) <= 0 and state.get("layer_built", now) < now - 1.0:
+            destroy_glow()
+            if not ensure_glow(pc):
+                return
     capture = weak_get(state["capture"])
     if len(tags) != state.get("captured_count"):
         state["captured_count"] = len(tags)
