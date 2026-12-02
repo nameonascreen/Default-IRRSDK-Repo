@@ -36,11 +36,11 @@ ADS_THRESHOLD = 0.8
 
 GLOW_COLOR = (1.0, 0.12, 0.08)
 # The capture renders at this fraction of the screen's resolution
-CAPTURE_SCALE = 0.4
+CAPTURE_SCALE = 0.3
 # Halo: the silhouette spread outwards in rings at these offsets (capture pixels - the capture is
 # smaller than the screen), each ring this strong, so it fades out with distance
-HALO_RINGS = ((0.8, 1.0), (1.6, 0.55), (2.6, 0.22))
-HALO_DIRECTIONS = 12
+HALO_RINGS = ((0.6, 1.0), (1.2, 0.55), (2.0, 0.22))
+HALO_DIRECTIONS = 8
 HALO_OPACITY = 0.95
 FILL_OPACITY = 0.3
 CAPTURE_FLAGS_OFF = (
@@ -74,6 +74,31 @@ CAPTURE_FLAGS_OFF = (
     "LensFlares",
     "Lumen",
     "Nanite",
+    "DirectLighting",
+    "DirectionalLights",
+    "PointLights",
+    "SpotLights",
+    "RectLights",
+    "ShadowFrustums",
+    "Tonemapper",
+    "ColorGrading",
+    "Vignette",
+    "DepthOfField",
+    "SeparateTranslucency",
+    "VolumetricLightmap",
+    "IndirectLightingCache",
+    "LightShafts",
+    "HighResScreenshotMask",
+    "HMDDistortion",
+    "Refraction",
+    "SubsurfaceScattering",
+    "Hair",
+    "InstancedFoliage",
+    "InstancedGrass",
+    "Landscape",
+    "Paper2DSprites",
+    "TextRender",
+    "Widget",
 )
 
 ICON_SIZE = 30.0
@@ -422,6 +447,7 @@ def ensure_glow(pc: UObject) -> bool:
     state["spread"] = WeakPointer(spread)
     state["halo"] = WeakPointer(halo)
     state["mask_size"] = (w, h)
+    state["draws"] = Draws(w, h)
     update_capture_list()
 
     widget = make_widget(pc, mask, halo)
@@ -554,41 +580,48 @@ def follow_camera(pc: UObject, capture: UObject) -> None:
     )
 
 
-def draw_to(pc: UObject, target: UObject, clear_alpha: float, draws: list[tuple[UObject, float, float, float]]) -> None:
+class Draws:
+    """The structs the glow draws reuse every frame (building them is the slow part in Python)."""
+
+    def __init__(self, w: int, h: int) -> None:
+        def vec(x: float, y: float) -> WrappedStruct:
+            return unrealsdk.make_struct("Vector2D", X=x, Y=y)
+
+        self.size = vec(float(w), float(h))
+        self.zero = vec(0.0, 0.0)
+        self.one = vec(1.0, 1.0)
+        self.pivot = vec(0.5, 0.5)
+        self.full = color(1, 1, 1, 1)
+        self.clear = color(1, 1, 1, 1)
+        self.context = unrealsdk.make_struct("DrawToRenderTargetContext")
+        self.screen_size = vec(0.0, 0.0)
+        self.spread: list[tuple[WrappedStruct, WrappedStruct]] = []
+        for radius, strength in HALO_RINGS:
+            for i in range(HALO_DIRECTIONS):
+                a = 2 * math.pi * (i + 0.5 * (radius > HALO_RINGS[0][0])) / HALO_DIRECTIONS
+                self.spread.append((vec(math.cos(a) * radius, math.sin(a) * radius), color(1, 1, 1, strength)))
+        self.krl = unrealsdk.find_class("KismetRenderingLibrary").ClassDefaultObject
+
+
+def draw_to(pc: UObject, target: UObject, draws: list[tuple[UObject, WrappedStruct, WrappedStruct]]) -> None:
     """
-    Clears a render target (white, with the given alpha) and draws textures onto it with "alpha
-    holdout" blending, which leaves the colour alone and multiplies the alpha by
-    (1 - the drawn texture's alpha x the strength). Each draw is (texture, x offset, y offset,
-    strength).
+    Clears a render target (white, alpha 1) and draws textures onto it with "alpha holdout"
+    blending, which leaves the colour alone and multiplies the alpha by (1 - the drawn texture's
+    alpha x the strength). Each draw is (texture, offset, strength as a colour's alpha).
     """
-    krl = unrealsdk.find_class("KismetRenderingLibrary").ClassDefaultObject
-    krl.ClearRenderTarget2D(pc, target, color(1, 1, 1, clear_alpha))
-    result = krl.BeginDrawCanvasToRenderTarget(
-        pc, target, None, unrealsdk.make_struct("Vector2D"), unrealsdk.make_struct("DrawToRenderTargetContext"),
-    )
+    cache: Draws = state["draws"]
+    krl = cache.krl
+    krl.ClearRenderTarget2D(pc, target, cache.clear)
+    result = krl.BeginDrawCanvasToRenderTarget(pc, target, None, cache.screen_size, cache.context)
     values = result if isinstance(result, tuple) else (result,)
     canvas = next((v for v in values if isinstance(v, UObject)), None)
     context = next((v for v in values if isinstance(v, WrappedStruct) and not hasattr(v, "X")), None)
     if canvas is None or context is None:
         report("Couldn't draw the glow")
         return
-    w, h = state["mask_size"]
-    size = unrealsdk.make_struct("Vector2D", X=float(w), Y=float(h))
-    zero = unrealsdk.make_struct("Vector2D", X=0.0, Y=0.0)
-    one = unrealsdk.make_struct("Vector2D", X=1.0, Y=1.0)
-    pivot = unrealsdk.make_struct("Vector2D", X=0.5, Y=0.5)
-    for texture, dx, dy, strength in draws:
-        canvas.K2_DrawTexture(
-            texture,
-            unrealsdk.make_struct("Vector2D", X=dx, Y=dy),
-            size,
-            zero,
-            one,
-            color(1, 1, 1, strength),
-            6,  # Alpha holdout
-            0.0,
-            pivot,
-        )
+    draw = canvas.K2_DrawTexture
+    for texture, offset, strength in draws:
+        draw(texture, offset, cache.size, cache.zero, cache.one, strength, 6, 0.0, cache.pivot)  # 6 = holdout
     krl.EndDrawCanvasToRenderTarget(pc, context)
     stats["draws"] += 1
 
@@ -607,14 +640,10 @@ def update_mask(pc: UObject) -> None:
         # Something got garbage collected - start again
         destroy_glow()
         return
-    draw_to(pc, mask, 1.0, [(target, 0.0, 0.0, 1.0)])
-    offsets = []
-    for radius, strength in HALO_RINGS:
-        for i in range(HALO_DIRECTIONS):
-            a = 2 * math.pi * (i + 0.5 * (radius > HALO_RINGS[0][0])) / HALO_DIRECTIONS
-            offsets.append((mask, math.cos(a) * radius, math.sin(a) * radius, strength))
-    draw_to(pc, spread, 1.0, offsets)
-    draw_to(pc, halo, 1.0, [(spread, 0.0, 0.0, 1.0), (mask, 0.0, 0.0, 1.0)])
+    cache: Draws = state["draws"]
+    draw_to(pc, mask, [(target, cache.zero, cache.full)])
+    draw_to(pc, spread, [(mask, offset, strength) for offset, strength in cache.spread])
+    draw_to(pc, halo, [(spread, cache.zero, cache.full), (mask, cache.zero, cache.full)])
 
 
 def faction_icon(pawn: UObject) -> UObject | None:
@@ -691,6 +720,27 @@ def tick(generation: int) -> None:
         run_on_game_thread(lambda: tick(generation))
 
 
+def any_in_view(pc: UObject, tags: list[Tag]) -> bool:
+    """Whether any tagged enemy is roughly in front of the camera (generously - part of them may
+    be on screen even when their middle isn't)."""
+    cam = pc.PlayerCameraManager
+    origin = cam.GetCameraLocation()
+    rot = cam.GetCameraRotation()
+    pitch, yaw = math.radians(rot.Pitch), math.radians(rot.Yaw)
+    forward = (math.cos(pitch) * math.cos(yaw), math.cos(pitch) * math.sin(yaw), math.sin(pitch))
+    limit = math.cos(math.radians(min(85.0, cam.GetFOVAngle() / 2 + 20.0)))
+    for tag in tags:
+        pawn = weak_get(tag.pawn)
+        if pawn is None:
+            continue
+        loc = pawn.K2_GetActorLocation()
+        dx, dy, dz = loc.X - origin.X, loc.Y - origin.Y, loc.Z - origin.Z
+        dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if dist < 300 or (dx * forward[0] + dy * forward[1] + dz * forward[2]) / dist > limit:
+            return True
+    return False
+
+
 def update() -> None:
     now = time.monotonic()
     tags = live_tags(now)
@@ -709,6 +759,10 @@ def update() -> None:
         state["captured_count"] = len(tags)
         state["next_list"] = now + 1.0
         update_capture_list()
+    if not any_in_view(pc, tags):
+        # Nothing to draw - skip the capture (the expensive part) entirely
+        weak_get(state["widget"]).SetVisibility(1)
+        return
     # Captured right here, with the camera as it is now, rather than by the engine at some point
     # in the frame - otherwise the glow trails a frame or two behind
     follow_camera(pc, capture)
