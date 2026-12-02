@@ -36,6 +36,8 @@ PRESS_DEBOUNCE = 0.4
 ADS_THRESHOLD = 0.8
 # How often (s) to look for a newly drawn weapon's aiming object, at most
 ADS_RESCAN = 3.0
+# How long after you spawn (s) to get the slow one-off setup done
+WARM_UP_DELAY = 2.0
 
 GLOW_COLOR = (1.0, 0.12, 0.08)
 # The capture renders at this fraction of the screen's resolution
@@ -1173,6 +1175,20 @@ def build_fill(
             then=[(occluded, cache.zero, cache.full, 4), *behind_view])
 
 
+FACTION_NAMES = {"BLUEFOR": "BlueFor", "GREYFOR": "GreyFor", "OPFOR": "OpFor", "FANG": "FANG"}
+
+
+def preload_icons() -> None:
+    """Finds every faction's icon in one go (searching for them is slow)."""
+    setups = [s for s in unrealsdk.find_all("IRRFactionSetup", exact=False) if not s.Name.startswith("Default__")]
+    for faction, name in FACTION_NAMES.items():
+        icon = next((s.Icon for s in setups if faction in s.Name.upper() and s.Icon is not None), None)
+        if icon is None:
+            icon = load_object(f"{ICON_DIR}/{name}-Icon.{name}-Icon")
+        if icon is not None:
+            icon_cache[faction] = WeakPointer(icon)
+
+
 def faction_icon(pawn: UObject) -> UObject | None:
     """The game's icon for an enemy's faction (from the faction data assets)."""
     try:
@@ -1190,8 +1206,7 @@ def faction_icon(pawn: UObject) -> UObject | None:
             icon = setup.Icon
             break
     if icon is None:
-        names = {"BLUEFOR": "BlueFor", "GREYFOR": "GreyFor", "OPFOR": "OpFor", "FANG": "FANG"}
-        name = names.get(faction)
+        name = FACTION_NAMES.get(faction)
         icon = load_object(f"{ICON_DIR}/{name}-Icon.{name}-Icon") if name else None
     if icon is not None:
         icon_cache[faction] = WeakPointer(icon)
@@ -1322,6 +1337,39 @@ def any_in_view(pc: UObject, tags: list[Tag]) -> bool:
     return False
 
 
+def warm_up(now: float) -> None:
+    """
+    Gets the slow one-off work done shortly after you spawn, a step per frame, instead of all at
+    once on your first tag (which froze the game for a moment): building the glow, finding the
+    aiming objects and faction icons, and drawing the glow once (the first draw sets up shaders).
+    """
+    pc = find_controller()
+    if pc is None or pc.Pawn is None:
+        return
+    pawn = pc.Pawn
+    if state.get("warm_pawn") is not pawn:
+        state["warm_pawn"] = pawn
+        state["warm_step"] = 0
+        state["warm_at"] = now + WARM_UP_DELAY
+        return
+    step = state.get("warm_step", 0)
+    if step > 3 or now < state.get("warm_at", 0.0):
+        return
+    state["warm_step"] = step + 1
+    try:
+        if step == 0:
+            ensure_glow(pc)
+        elif step == 1:
+            ads_objects(rescan=True)
+        elif step == 2:
+            if weak_get(state.get("widget")) is not None:
+                update_mask(pc)
+        else:
+            preload_icons()
+    except Exception:  # noqa: BLE001
+        report("Couldn't prepare the glow")
+
+
 def update() -> None:
     now = time.monotonic()
     tags = live_tags(now)
@@ -1332,6 +1380,7 @@ def update() -> None:
         state["captured_count"] = 0
         if widget is not None:
             widget.SetVisibility(1)
+        warm_up(now)
         return
     pc = find_controller()
     if pc is None:
