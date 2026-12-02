@@ -161,7 +161,23 @@ def find_controller() -> UObject | None:
 
 
 def is_alive(pawn: UObject | None) -> bool:
-    return pawn is not None and pawn.Controller is not None
+    """
+    Whether an enemy is alive. (Their controller isn't a reliable sign - a dead enemy's body can
+    keep it. The dead pawn also stays standing where it died, hidden from the main view, so a dead
+    tagged enemy would leave a frozen silhouette behind.)
+    """
+    if pawn is None or pawn.Controller is None:
+        return False
+    try:
+        for health in pawn.K2_GetComponentsByClass(unrealsdk.find_class("HealthComponent")):
+            dead = health.GetIsDead()
+            if isinstance(dead, tuple):
+                dead = dead[0]
+            if dead:
+                return False
+    except Exception:  # noqa: BLE001
+        pass
+    return True
 
 
 def load_object(path: str) -> UObject | None:
@@ -198,7 +214,7 @@ def aimed_enemy(pc: UObject) -> UObject | None:
         if ctrl.Name.startswith("Default__"):
             continue
         pawn = ctrl.Pawn
-        if pawn is None:
+        if not is_alive(pawn):
             continue
         loc = pawn.K2_GetActorLocation()
         dx, dy, dz = loc.X - origin.X, loc.Y - origin.Y, loc.Z + 20 - origin.Z
