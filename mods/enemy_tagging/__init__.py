@@ -329,18 +329,16 @@ def tag_key() -> None:
 
 
 def aiming() -> bool:
-    """Whether the player is aiming down sights (looking through the binoculars)."""
-    pc = find_controller()
-    if pc is None:
-        return False
-    ads_cls = unrealsdk.find_class("FirstPersonWeaponADS")
+    """Whether the player is aiming down sights (looking through the binoculars). Only the player
+    has first-person aiming, so any live aiming object will do."""
     found = False
-    for actor in (pc.Pawn, *attached_actors(pc.Pawn)):
+    for ads in unrealsdk.find_all("FirstPersonWeaponADS", exact=False):
+        if ads.Name.startswith("Default__"):
+            continue
+        found = True
         try:
-            for ads in actor.K2_GetComponentsByClass(ads_cls):
-                found = True
-                if ads.AimAlpha > ADS_THRESHOLD:
-                    return True
+            if ads.AimAlpha > ADS_THRESHOLD:
+                return True
         except Exception:  # noqa: BLE001
             continue
     if not found:
@@ -483,6 +481,12 @@ def make_widget(_pc: UObject, mask: UObject, halo: UObject) -> UObject | None:
 
     add_layer(mask, FILL_OPACITY)
     add_layer(halo, HALO_OPACITY)
+    # The spread texture is never shown, but something has to reference it or the garbage collector
+    # takes it (the mod's own references don't count)
+    keeper = unrealsdk.construct_object("Image", tree)
+    keeper.SetBrushResourceObject(state["spread"]())
+    keeper.SetVisibility(1)  # Collapsed
+    canvas.AddChildToCanvas(keeper)
 
     icons = unrealsdk.construct_object("CanvasPanel", tree)
     icon_slot = canvas.AddChildToCanvas(icons)
@@ -600,6 +604,8 @@ def update_mask(pc: UObject) -> None:
     target, mask = weak_get(state["target"]), weak_get(state["mask"])
     spread, halo = weak_get(state.get("spread")), weak_get(state.get("halo"))
     if target is None or mask is None or spread is None or halo is None:
+        # Something got garbage collected - start again
+        destroy_glow()
         return
     draw_to(pc, mask, 1.0, [(target, 0.0, 0.0, 1.0)])
     offsets = []
