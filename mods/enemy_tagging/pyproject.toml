@@ -1,0 +1,10 @@
+[project]
+name = "enemy_tagging"
+version = "1.0.0"
+description = "Tag enemies by aiming at them with binoculars and pressing the attachments button. Tagged enemies glow red through walls and show their faction above their head."
+authors = [{ name = "Claude" }, { name = "screen names" }]
+requires-python = ">=3.13"
+
+[tool.sdkmod]
+name = "Enemy Tagging"
+supported_games = ["IRR"]
