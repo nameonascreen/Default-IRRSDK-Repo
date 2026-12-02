@@ -34,6 +34,8 @@ MAX_RANGE = 1500.0  # m
 PRESS_DEBOUNCE = 0.4
 # How far into aiming down sights you have to be (0-1)
 ADS_THRESHOLD = 0.8
+# How often (s) to look for a newly drawn weapon's aiming object, at most
+ADS_RESCAN = 3.0
 
 GLOW_COLOR = (1.0, 0.12, 0.08)
 # The capture renders at this fraction of the screen's resolution
@@ -163,9 +165,27 @@ state: dict[str, Any] = {
     "icon_layer": None,
 }
 alive = [0]
+icon_cache: dict[str, WeakPointer] = {}
 reported: set[str] = set()
 # Counters, for diagnosing
 stats = {"ticks": 0, "captures": 0, "draws": 0, "late": 0, "early": 0}
+# Slowest times (ms) seen for each part of the work, for tracking down hitches
+slowest: dict[str, float] = {}
+
+
+class timed:
+    """Records how long a block takes in `slowest` (if it's the slowest so far)."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def __enter__(self) -> None:
+        self.start = time.perf_counter()
+
+    def __exit__(self, *_: Any) -> None:
+        ms = (time.perf_counter() - self.start) * 1000
+        if ms > slowest.get(self.name, 0.0):
+            slowest[self.name] = ms
 
 
 # region Helpers
@@ -250,6 +270,20 @@ def tag_expiry(now: float) -> float | None:
     return None if duration is None else now + duration
 
 
+def level_actors(pc: UObject, class_name: str) -> list[UObject]:
+    """Actors of a class in the level (going through the level's actors, not every object)."""
+    statics = unrealsdk.find_class("GameplayStatics").ClassDefaultObject
+    result = statics.GetAllActorsOfClass(pc, unrealsdk.find_class(class_name), [])
+    values = result if isinstance(result, tuple) else (result,)
+    for value in values:
+        if value is not None and value is not Ellipsis and not isinstance(value, (bool, int, float)):
+            try:
+                return [a for a in value if a is not None]
+            except TypeError:
+                continue
+    return []
+
+
 def aimed_enemy(pc: UObject) -> UObject | None:
     """The enemy nearest the middle of the screen, if they're close enough to it and in sight."""
     cam = pc.PlayerCameraManager
@@ -259,9 +293,7 @@ def aimed_enemy(pc: UObject) -> UObject | None:
     forward = (math.cos(pitch) * math.cos(yaw), math.cos(pitch) * math.sin(yaw), math.sin(pitch))
 
     best: tuple[float, UObject] | None = None
-    for ctrl in unrealsdk.find_all("AIController", exact=False):
-        if ctrl.Name.startswith("Default__"):
-            continue
+    for ctrl in level_actors(pc, "AIController"):
         pawn = ctrl.Pawn
         if not is_alive(pawn):
             continue
@@ -347,14 +379,15 @@ def try_tag() -> None:
 def holding_binoculars() -> bool:
     """Whether the player has the binoculars out (they're only drawn while held)."""
     pc = find_controller()
-    for binoculars in unrealsdk.find_all("BP_M1050_LRF_Binoculars_C", exact=False):
-        if binoculars.Name.startswith("Default__"):
-            continue
+    if pc is None or pc.Pawn is None:
+        return False
+    # (Everything you carry is attached to you - looked through rather than searching every object)
+    for actor in attached_actors(pc.Pawn):
         try:
-            if binoculars.WasRecentlyRendered(0.25) and (pc is None or binoculars.GetDistanceTo(pc.Pawn) < 300):
+            if actor.Class.Name.startswith("BP_M1050_LRF_Binoculars") and actor.WasRecentlyRendered(0.25):
                 return True
         except Exception:  # noqa: BLE001
-            return True
+            continue
     return False
 
 
@@ -369,29 +402,49 @@ def holding_binoculars() -> bool:
     ),
 )
 def tag_key() -> None:
-    if holding_binoculars() and aiming():
-        try_tag()
+    with timed("tag key"):
+        if holding_binoculars() and aiming():
+            try_tag()
+
+
+def ads_objects(rescan: bool = False) -> list[UObject]:
+    """
+    The player's first-person aiming objects. Searching every object in the game for them takes
+    long enough to hitch, so they're remembered. They're only searched for again when none are
+    known (at most every few seconds), or - when tagging - if none of the known ones is aiming (a
+    newly drawn weapon can bring its own).
+    """
+    found = [ads for ads in (w() for w in state.get("ads", [])) if ads is not None]
+    now = time.monotonic()
+    if found and not (rescan and not any(float(getattr(ads, "AimAlpha", 0.0)) > ADS_THRESHOLD for ads in found)):
+        return found
+    if now < state.get("ads_scanned", -100.0) + ADS_RESCAN:
+        return found
+    state["ads_scanned"] = now
+    found = [ads for ads in unrealsdk.find_all("FirstPersonWeaponADS", exact=False) if not ads.Name.startswith("Default__")]
+    state["ads"] = [WeakPointer(ads) for ads in found]
+    return found
+
+
+def aim_alpha(rescan: bool = False) -> float:
+    """How far into aiming down sights the player is (0-1, 0 if unknown)."""
+    best = 0.0
+    for ads in ads_objects(rescan):
+        try:
+            best = max(best, float(ads.AimAlpha))
+        except Exception:  # noqa: BLE001
+            continue
+    return best
 
 
 def aiming() -> bool:
-    """Whether the player is aiming down sights (looking through the binoculars). Only the player
-    has first-person aiming, so any live aiming object will do."""
-    found = False
-    for ads in unrealsdk.find_all("FirstPersonWeaponADS", exact=False):
-        if ads.Name.startswith("Default__"):
-            continue
-        found = True
-        try:
-            if ads.AimAlpha > ADS_THRESHOLD:
-                return True
-        except Exception:  # noqa: BLE001
-            continue
-    if not found:
+    """Whether the player is aiming down sights (looking through the binoculars)."""
+    if not ads_objects(rescan=True):
         if "no ads" not in reported:
             reported.add("no ads")
             logging.warning(f"{LOG} Couldn't find the aiming component - tagging without needing to aim")
         return True
-    return False
+    return aim_alpha(rescan=True) > ADS_THRESHOLD
 
 
 def live_tags(now: float) -> list[Tag]:
@@ -602,7 +655,9 @@ def ensure_glow(pc: UObject) -> bool:
     if widget is None:
         return False
     state["widget"] = WeakPointer(widget)
-    add_late_hooks()
+    if not late_hooks:
+        # (Searching the widgets is slow - done once, the hooks stay for later levels)
+        add_late_hooks()
     return True
 
 
@@ -738,7 +793,6 @@ def destroy_glow() -> None:
                 extra_capture.K2_DestroyComponent(extra_capture)
             except Exception:  # noqa: BLE001
                 pass
-    remove_late_hooks()
     restore_owner_see()
     for key in (
         "widget", "widget_parent", "capture", "target", "mask", "spread", "halo", "icon_layer", "cutout",
@@ -781,6 +835,11 @@ def attached_actors(pawn: UObject) -> list[UObject]:
 
 
 def update_capture_list() -> None:
+    with timed("capture list"):
+        refresh_capture_list()
+
+
+def refresh_capture_list() -> None:
     capture = weak_get(state["capture"])
     if capture is None:
         return
@@ -890,19 +949,6 @@ def view_cut_wanted() -> bool:
     return state.get("view_wanted", True)
 
 
-def aim_alpha() -> float:
-    """How far into aiming down sights the player is (0-1, 0 if unknown)."""
-    best = 0.0
-    for ads in unrealsdk.find_all("FirstPersonWeaponADS", exact=False):
-        if ads.Name.startswith("Default__"):
-            continue
-        try:
-            best = max(best, float(ads.AimAlpha))
-        except Exception:  # noqa: BLE001
-            continue
-    return best
-
-
 def follow_camera(pc: UObject, capture: UObject) -> None:
     cam = pc.PlayerCameraManager
     capture.FOVAngle = cam.GetFOVAngle()
@@ -928,7 +974,8 @@ def on_late_tick(*_: Any) -> None:
     if pc is None:
         return
     try:
-        update_mask(pc)
+        with timed("build"):
+            update_mask(pc)
         stats["late"] += 1
     except Exception:  # noqa: BLE001
         report("Couldn't build the glow")
@@ -936,7 +983,6 @@ def on_late_tick(*_: Any) -> None:
 
 def add_late_hooks() -> None:
     """Hooks the Tick of the live HUD widgets that have one (a few, in case some are hidden)."""
-    remove_late_hooks()
     user_widget = unrealsdk.find_class("UserWidget")
     seen: set[str] = set()
     for widget in unrealsdk.find_all("UserWidget", exact=False):
@@ -1133,14 +1179,23 @@ def faction_icon(pawn: UObject) -> UObject | None:
         faction = str(pawn.Faction.TagName).rsplit(".", 1)[-1].upper()
     except Exception:  # noqa: BLE001
         return None
+    cached = icon_cache.get(faction)
+    if cached is not None and cached() is not None:
+        return cached()
+    icon = None
     for setup in unrealsdk.find_all("IRRFactionSetup", exact=False):
         if setup.Name.startswith("Default__"):
             continue
         if faction and faction in setup.Name.upper() and setup.Icon is not None:
-            return setup.Icon
-    names = {"BLUEFOR": "BlueFor", "GREYFOR": "GreyFor", "OPFOR": "OpFor", "FANG": "FANG"}
-    name = names.get(faction)
-    return load_object(f"{ICON_DIR}/{name}-Icon.{name}-Icon") if name else None
+            icon = setup.Icon
+            break
+    if icon is None:
+        names = {"BLUEFOR": "BlueFor", "GREYFOR": "GreyFor", "OPFOR": "OpFor", "FANG": "FANG"}
+        name = names.get(faction)
+        icon = load_object(f"{ICON_DIR}/{name}-Icon.{name}-Icon") if name else None
+    if icon is not None:
+        icon_cache[faction] = WeakPointer(icon)
+    return icon
 
 
 def update_icon(pc: UObject, tag: Tag) -> None:
@@ -1194,7 +1249,8 @@ def tick(generation: int) -> None:
         return
     try:
         stats["ticks"] += 1
-        update()
+        with timed("update"):
+            update()
     except Exception:  # noqa: BLE001
         report("Update failed")
     finally:
@@ -1278,7 +1334,11 @@ def update() -> None:
             widget.SetVisibility(1)
         return
     pc = find_controller()
-    if pc is None or not ensure_glow(pc):
+    if pc is None:
+        return
+    with timed("ensure glow"):
+        ready = ensure_glow(pc)
+    if not ready:
         return
     capture = weak_get(state["capture"])
     if len(tags) != state.get("captured_count") or now >= state.get("next_list", 0.0):
@@ -1348,6 +1408,7 @@ def on_enable() -> None:
 def on_disable() -> None:
     alive[0] += 1
     destroy_glow()
+    remove_late_hooks()
     state["tags"] = {}
 
 
