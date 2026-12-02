@@ -37,7 +37,6 @@ TRACKER_CLASS = "IRRAITargetTracker"
 EXTRA_CLASSES = {
     "behavior": "IRRAIBehaviorComponent",
     "search": "IRRAISearchComponent",
-    "data": "IRRAIDataComponent",
     "aim": "IRRAIAimComponent",
 }
 MARKER_PKG = "/Game/Blueprints/InteractionSystem/Widgets/W_InteractionTargetMarker"
@@ -61,8 +60,6 @@ EVALUATE_INTERVAL = 0.25
 EVENT_WINDOW = 3.0
 # ...or lost sight of you this recently (going behind cover mid-fight)
 LOST_SIGHT_GRACE = 2.0
-# Per-enemy readings, written while enemies are after you, for tuning the status
-DEBUG_FILE = Path(__file__).resolve().parents[2] / "detection_debug.txt"
 ENEMY_REFRESH = 2.0
 CONTROLLER_RESCAN = 15.0
 
@@ -82,16 +79,6 @@ show_status = BoolOption(
 )
 
 
-debug_log = BoolOption(
-    "Debug Log",
-    True,
-    description=(
-        "Writes what each enemy is doing about you to sdk_mods/detection_debug.txt while they're "
-        "after you, for tuning the status."
-    ),
-)
-
-
 class Enemy:
     def __init__(self, pawn: UObject, tracker: UObject, extra: dict[str, UObject | None]) -> None:
         self.pawn = WeakPointer(pawn)
@@ -100,7 +87,6 @@ class Enemy:
         # fired
         self.behavior = WeakPointer(extra["behavior"]) if extra.get("behavior") else None
         self.search = WeakPointer(extra["search"]) if extra.get("search") else None
-        self.data = WeakPointer(extra["data"]) if extra.get("data") else None
         # Knows whether the enemy is shooting right now
         self.aim = WeakPointer(extra["aim"]) if extra.get("aim") else None
         self.comp: WeakPointer | None = None
@@ -128,10 +114,19 @@ state: dict[str, Any] = {
     "last_hit": -1e9,
 }
 alive = [0]
-debug: dict[str, Any] = {"next": 0.0, "errors": {}}
+reported: set[str] = set()
 
 
 # region Helpers
+
+
+def report(what: str) -> None:
+    """Logs an error (with its traceback) the first time it happens, rather than every frame."""
+    if what in reported:
+        return
+    reported.add(what)
+    logging.error(f"{LOG} {what}")
+    traceback.print_exc()
 
 
 def weak_get(weak: WeakPointer | None) -> UObject | None:
@@ -185,7 +180,7 @@ def eye_texture(world_context: UObject) -> UObject | None:
         lib = unrealsdk.find_class("KismetRenderingLibrary").ClassDefaultObject
         tex = lib.ImportFileAsTexture2D(world_context, str(path))
     except Exception:  # noqa: BLE001
-        traceback.print_exc()
+        report("Couldn't load the eye icon")
         tex = None
     if tex is not None:
         state["eye"] = WeakPointer(tex)
@@ -245,7 +240,6 @@ def make_marker(enemy: Enemy, pawn: UObject) -> bool:
     enemy.widget = WeakPointer(widget)
     enemy.shown = True
     enemy.last = None
-    logging.misc(f"{LOG} Added a marker to {pawn.Name}")
     return True
 
 
@@ -281,7 +275,7 @@ def set_marker(enemy: Enemy, fill: float, spotted: bool) -> None:
             if part is not None:
                 part.SetColorAndOpacity(tint)
     except Exception:  # noqa: BLE001
-        traceback.print_exc()
+        report("Couldn't update a marker's fill")
 
 
 def hide_marker(enemy: Enemy) -> None:
@@ -340,7 +334,6 @@ class StatusLabel:
         self.opacity = -1.0
         self.next_place = 0.0
         self.padding: tuple[float, float, float] | None = None
-        self.health_shown = False
 
 
 def add_label(bars: UObject) -> StatusLabel | None:
@@ -384,7 +377,6 @@ def add_label(bars: UObject) -> StatusLabel | None:
         pass
     entry = StatusLabel(label, slot, bars, size_box)
     place_label(entry, force=True)
-    logging.misc(f"{LOG} Added the status text to the HUD")
     return entry
 
 
@@ -468,7 +460,7 @@ def update_status(now: float, dt: float) -> None:
             try:
                 entry = add_label(bars)
             except Exception:  # noqa: BLE001
-                traceback.print_exc()
+                report("Couldn't add the status text to the HUD")
                 entry = None
             if entry is not None:
                 entries.append(entry)
@@ -502,10 +494,6 @@ def update_status(now: float, dt: float) -> None:
             entry.next_place = now + 0.5
             place_label(entry)
         health = health_opacity(entry)
-        if (health > 0.5) != entry.health_shown:  # noqa: PLR2004
-            entry.health_shown = health > 0.5  # noqa: PLR2004
-            if debug_log.value:
-                write_debug_lines([f"t={now:.1f} health bar {'shown' if entry.health_shown else 'hidden'}"])
         goal = max(1.0 if forced else 0.0, health)
         if entry.opacity < 0 or goal >= entry.opacity:
             # Appearing is instant; disappearing fades
@@ -571,9 +559,6 @@ def refresh_enemies(player: UObject) -> None:
                 extra[key] = comps[0] if comps else None
             found.append((d, pawn, trackers[0], extra))
     found.sort(key=lambda t: t[0])
-    if len(found) != state.get("last_count"):
-        state["last_count"] = len(found)
-        logging.misc(f"{LOG} Tracking {len(found)} enemies")
 
     enemies: dict[str, Enemy] = state["enemies"]
     keep = set()
@@ -666,15 +651,10 @@ def raise_alert(now: float, detector: Enemy | None) -> None:
 
 
 def call(obj: UObject, func: str, *args: Any) -> Any:
-    """Calls a game function, returning None (and noting the error once for the debug log) if it
-    fails."""
+    """Calls a game function, returning None if it fails."""
     try:
         return getattr(obj, func)(*args)
-    except Exception as ex:  # noqa: BLE001
-        errors = debug["errors"]
-        key = f"{func}{len(args)}"
-        if key not in errors:
-            errors[key] = f"{type(ex).__name__}: {ex}"
+    except Exception:  # noqa: BLE001
         return None
 
 
@@ -685,18 +665,14 @@ def truthy(result: Any) -> bool:
     return bool(result)
 
 
-def recent(target: UObject, func: str, window: float) -> tuple[bool, Any]:
-    """
-    Asks an enemy's target data whether something (seen you, been shot at by you...) happened
-    within the last few seconds. Returns whether it did, and the raw result for the debug log.
-    """
-    result = call(target, func, window)
-    if result is None:
-        result = call(target, func)
+def recent(target: UObject, func: str, window: float) -> bool:
+    """Asks an enemy's target data whether something (been shot at by you...) happened within the
+    last few seconds. These return whether it ever happened, and how long ago."""
+    result = call(target, func)
     if isinstance(result, tuple) and len(result) >= 2:  # noqa: PLR2004
         happened, since = result[0], result[1]
-        return bool(happened) and isinstance(since, (int, float)) and since <= window, result
-    return bool(result), result
+        return bool(happened) and isinstance(since, (int, float)) and since <= window
+    return False
 
 
 def evaluate_enemies(now: float, player: UObject) -> None:
@@ -714,8 +690,6 @@ def evaluate_enemies(now: float, player: UObject) -> None:
     if not isinstance(world_time, (int, float)):
         world_time = None
 
-    write_debug = debug_log.value and now >= debug["next"]
-    lines: list[str] = []
     combat = searching = 0
     for enemy in state["enemies"].values():
         pawn = weak_get(enemy.pawn)
@@ -749,9 +723,8 @@ def evaluate_enemies(now: float, player: UObject) -> None:
             aim = weak_get(enemy.aim)
             shoot_status = call(aim, "GetShootStatus") if aim is not None else None
             shooting = is_shooting(shoot_status)
-            seen, seen_raw = recent(target, "GetTargetSeen", EVENT_WINDOW)
-            shot, shot_raw = recent(target, "GetHasTargetShotAtMe", EVENT_WINDOW)
-            hurt, hurt_raw = recent(target, "GetHasTargetDamageMe", EVENT_WINDOW)
+            shot = recent(target, "GetHasTargetShotAtMe", EVENT_WINDOW)
+            hurt = recent(target, "GetHasTargetDamageMe", EVENT_WINDOW)
 
             fighting = sees or (
                 after_you
@@ -770,35 +743,13 @@ def evaluate_enemies(now: float, player: UObject) -> None:
                 # on alert (not at peace) somewhere far off doesn't
                 searching += 1
 
-            if write_debug:
-                data = weak_get(enemy.data)
-                gunfire = data.AIData.LastGunfireTime if data is not None else None
-                lines.append(
-                    f"  {str(pawn.Name)[-10:]} d={distance_m(pawn, player):.0f} peace={at_peace} "
-                    f"cur={current} vis={visible} gain={perception.GainValue:.2f} "
-                    f"visT={perception.TimeIsVisibleChanged:.1f} lost={lost_for} "
-                    f"search={is_searching} shoot={shoot_status} shootable={shootable} seen={seen_raw} "
-                    f"shot={shot_raw} hurt={hurt_raw} gunfire={gunfire} "
-                    f"-> {'FIGHT' if fighting else ('SEARCH' if is_searching else ('ALERT' if after_you else '-'))}",
-                )
-        except Exception as ex:  # noqa: BLE001
-            if write_debug:
-                lines.append(f"  error: {ex}")
+        except Exception:  # noqa: BLE001
             continue
 
     # Getting shot is always combat, whoever's doing it
     if now - state["last_hit"] < EVENT_WINDOW:
         combat += 1
     new = "combat" if combat else ("searching" if searching else "hidden")
-    if new != state["status"]:
-        logging.misc(f"{LOG} Status {state['status']} -> {new} ({combat} fighting, {searching} hunting)")
-    if write_debug and (lines or new != state["status"]):
-        debug["next"] = now + 1.0
-        header = f"t={now:.1f} world={world_time} status={new} fighting={combat} hunting={searching}"
-        if debug["errors"]:
-            header += f" errors={debug['errors']}"
-            debug["errors"] = {}
-        write_debug_lines([header, *lines])
     state["status"] = new
     if new == "hidden":
         state["alerted"] = False
@@ -841,14 +792,6 @@ def on_point_damage(_obj: UObject, args: WrappedStruct, _ret: Any, _func: BoundF
     on_player_hit(args)
 
 
-def write_debug_lines(lines: list[str]) -> None:
-    try:
-        with DEBUG_FILE.open("a", encoding="utf-8") as file:
-            file.write("\n".join(lines) + "\n")
-    except OSError:
-        pass
-
-
 def same(a: UObject | None, b: UObject | None) -> bool:
     try:
         return a is not None and b is not None and a._path_name() == b._path_name()
@@ -880,22 +823,16 @@ def update(dt: float) -> None:
     try:
         evaluate_enemies(now, player)
     except Exception:  # noqa: BLE001
-        traceback.print_exc()
+        report("Couldn't read what the enemies are doing")
     try:
         update_status(now, dt)
     except Exception:  # noqa: BLE001
-        if not state.get("status_warned"):
-            state["status_warned"] = True
-            logging.error(f"{LOG} Couldn't update the status text")
-            traceback.print_exc()
+        report("Couldn't update the status text")
     for enemy in list(state["enemies"].values()):
         try:
             update_enemy(enemy, player, now, dt)
         except Exception:  # noqa: BLE001
-            if not state.get("warned"):
-                state["warned"] = True
-                logging.error(f"{LOG} Couldn't update a marker")
-                traceback.print_exc()
+            report("Couldn't update a marker")
             hide_marker(enemy)
 
 
@@ -907,8 +844,7 @@ def tick(generation: int, last: float) -> None:
     try:
         update(dt)
     except Exception:  # noqa: BLE001
-        logging.error(f"{LOG} Update failed")
-        traceback.print_exc()
+        report("Update failed")
         state["next_refresh"] = time.monotonic() + 5.0
     run_on_game_thread(lambda: tick(generation, now))
 
@@ -917,11 +853,6 @@ def tick(generation: int, last: float) -> None:
 
 
 def on_enable() -> None:
-    logging.info(f"{LOG} Enabled")
-    try:
-        DEBUG_FILE.write_text("", encoding="utf-8")
-    except OSError:
-        pass
     alive[0] += 1
     generation = alive[0]
     state["next_refresh"] = 0.0

@@ -283,6 +283,9 @@ def wanted_edits(tac_sprinting: bool) -> frozenset[Edit]:
 generation = [0]
 
 
+tick_failed: list[bool] = []
+
+
 def tick(my_generation: int) -> None:
     """Runs every frame while enabled, keeping the edits in line with the options/sprint state."""
     if not mod.is_enabled or my_generation != generation[0]:
@@ -300,10 +303,13 @@ def tick(my_generation: int) -> None:
         else:
             frames_without_player[0] += 1
     except Exception:  # noqa: BLE001
-        logging.dev_warning("[Enhanced Actions] Error updating abilities")
-        import traceback  # noqa: PLC0415
+        # Once, not every frame
+        if not tick_failed:
+            tick_failed.append(True)
+            logging.error("[Enhanced Actions] Error updating abilities")
+            import traceback  # noqa: PLC0415
 
-        traceback.print_exc()
+            traceback.print_exc()
     run_on_game_thread(lambda: tick(my_generation))
 
 
@@ -510,7 +516,6 @@ def redirect_reversal(current: Reversal, target: str) -> None:
     if not resume:
         # Draw reversal + switching to yet another item: keep reversing, the game re-queues it
         return
-    logging.dev_warning(f"[Enhanced Actions] Resuming the {'draw' if current.is_draw else 'holster'}")
     set_rate(current, 1.0)
     reversal[0] = None
 
@@ -559,7 +564,6 @@ def on_ability_committed(obj: UObject, args: WrappedStruct, _ret: Any, _func: Bo
         if montage is not None and anim.Montage_IsPlaying(montage):
             found.append((anim, montage))
     if not found:
-        logging.dev_warning("[Enhanced Actions] No animation found to reverse")
         return
 
     if not is_draw:
@@ -568,10 +572,6 @@ def on_ability_committed(obj: UObject, args: WrappedStruct, _ret: Any, _func: Bo
         for anim, montage in found:
             window = equip_window_start(montage)
             if window is not None and float(anim.Montage_GetPosition(montage)) >= window:
-                logging.dev_warning(
-                    f"[Enhanced Actions] Too late to reverse {montage.Name}"
-                    f" ({float(anim.Montage_GetPosition(montage)):.2f}s, window at {window:.2f}s)",
-                )
                 return
 
     playing: list[tuple[WeakPointer, WeakPointer]] = []
@@ -581,10 +581,6 @@ def on_ability_committed(obj: UObject, args: WrappedStruct, _ret: Any, _func: Bo
         anim.Montage_SetPlayRate(montage, -rate * REVERSE_RATE)
         playing.append((WeakPointer(anim), WeakPointer(montage)))
         rates.append(rate)
-        logging.dev_warning(
-            f"[Enhanced Actions] Reversing {montage.Name} on {anim.Class.Name} at"
-            f" {float(anim.Montage_GetPosition(montage)):.2f}s",
-        )
 
     reversal[0] = Reversal(
         WeakPointer(equipment),
@@ -628,7 +624,6 @@ def poll_reversal() -> None:
     try:
         phase = int(equipment.GetSwapPhase())
         held = str(equipment.GetEquippedSlot().TagName)
-        logging.dev_warning(f"[Enhanced Actions] Reverse done, swap phase {phase}, holding {held}")
         if current.is_draw:
             finish_reversed_draw(equipment, phase)
             return
@@ -660,7 +655,6 @@ def finish_reversed_draw(equipment: UObject, phase: int) -> None:
     queued_id = ctypes.c_int32.from_address(addr + QUEUED_REQUEST).value
     if queued_id == 0:
         # Nothing queued (shouldn't happen) - let the draw play out normally again
-        logging.dev_warning("[Enhanced Actions] No queued swap after reversing a draw")
         return
     ctypes.c_uint8.from_address(addr + QUEUED_REQUEST + REQUEST_SKIP_HOLSTER).value = 1
     finish = find_finish_swap()
@@ -721,7 +715,6 @@ def check_stuck_swap() -> None:
     if now - watch.idle_since < STUCK_AFTER:
         return
 
-    logging.dev_warning(f"[Enhanced Actions] Swap stuck in phase {phase} - nudging it on")
     watch.idle_since = None
     if phase == SWAP_PHASE_HOLSTERING:
         equipment.OnHolsterMontageCompleted("None")

@@ -48,14 +48,10 @@ def fix_text_widget(text_widget: UObject | None) -> None:
     # "backpack"), so the stored text may already be fine - turn that transform off
     none_policy = unrealsdk.find_enum(TEXT_TRANSFORM_POLICY)["None"]
     if text_widget.TextTransformPolicy != none_policy:
-        logging.misc(
-            f"[Inventory Localization Fix] '{current}': transform {text_widget.TextTransformPolicy} -> None",
-        )
         text_widget.SetTextTransformPolicy(none_policy)
 
     if fixed != current:
         text_widget.SetText(fixed)
-        logging.misc(f"[Inventory Localization Fix] '{current}' -> '{fixed}'")
 
 
 def fix_slot(slot_widget: UObject) -> None:

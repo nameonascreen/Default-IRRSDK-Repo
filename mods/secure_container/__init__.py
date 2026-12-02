@@ -115,7 +115,6 @@ def item_tag() -> str:
     if tag is None:
         tag = next((t for t in ITEM_TAG_CANDIDATES if is_registered_tag(t)), ITEM_TAG_CANDIDATES[-1])
         state["item_tag"] = tag
-        logging.info(f"{LOG} Using item tag '{tag}'")
     return tag
 
 
@@ -231,7 +230,6 @@ def make_def(name: str, display: str, abbreviation: str, cols: int, rows: int) -
     # The item case accepts any item that isn't a container or a weapon
     grid.SupportedItems = list(item_case.ItemContainers[0].SupportedItems)
     d.ItemContainers = [grid]
-    logging.info(f"{LOG} Created the {display}")
     return d
 
 
@@ -326,7 +324,6 @@ def ensure_slot_entry() -> int:
 
     da.DefaultContainerList.append(entry)
     idx = len(da.DefaultContainerList) - 1
-    logging.info(f"{LOG} Added the secure container slot as container {idx}")
     return idx
 
 
@@ -366,7 +363,6 @@ def ensure_persistent(inv: UObject, idx: int) -> None:
     indexes = list(inv.PersistentContainerIndexes)
     if idx not in indexes:
         inv.PersistentContainerIndexes.append(idx)
-        logging.misc(f"{LOG} Marked container {idx} as kept on death")
 
 
 def find_main_container(inv: UObject, uid: WrappedStruct) -> tuple[int, WrappedStruct | None]:
@@ -406,7 +402,6 @@ def ensure_main_container(inv: UObject, idx: int) -> WrappedStruct | None:
     )
     inv.MainContainers.append(mc)
     inv.MainContainerUIDs.append(uid)
-    logging.info(f"{LOG} Added the secure container slot to the inventory")
     _, added = find_main_container(inv, uid)
     return added
 
@@ -436,9 +431,7 @@ def ensure_item(inv: UObject, mc: WrappedStruct) -> None:
     )
     inv.AddDefaultItem(default_item, mc_index, 0, 0, False, new_guid())
     _, mc = find_main_container(inv, mc.MainContainerUID)
-    if mc is not None and any(same(it.ItemDefinition, d) for it in mc.ContainerItems):
-        logging.info(f"{LOG} Equipped the {TIERS[0][0]}")
-    else:
+    if mc is None or not any(same(it.ItemDefinition, d) for it in mc.ContainerItems):
         logging.error(f"{LOG} Couldn't equip the secure container")
 
 
@@ -488,10 +481,9 @@ def grid_layout(inv: UObject) -> tuple[bool, bool]:
                 col_major = all(i == c * rows + r for i, r, c in slots)
                 layout = (cols_are_x, row_major or not col_major)
                 state["grid_layout"] = layout
-                logging.misc(f"{LOG} Grid layout: columns={'X' if cols_are_x else 'Y'}, row major={layout[1]}")
                 return layout
     except Exception:  # noqa: BLE001
-        traceback.print_exc()
+        report("grid_layout failed")
     return layout
 
 
@@ -571,7 +563,6 @@ def migrate_legacy(inv: UObject, item: WrappedStruct) -> None:
     for tier in range(len(TIERS)):
         d = tier_def(tier)
         if d is not None and regrid(inv, item, d):
-            logging.info(f"{LOG} Replaced the old secure container with the {TIERS[tier][0]}")
             save_inventory()
             refresh_ui()
             return
@@ -766,7 +757,6 @@ def inject_ui(widget: UObject) -> None:
         slot_widget.OverrideEquipToBox = holder
         gear_slot = insert_child(gear_column, gear_column.GetChildIndex(backpack_slot) + 1, slot_widget)
         copy_slot(backpack_slot.Slot, gear_slot)
-        logging.info(f"{LOG} Added the secure container to the inventory screen")
 
     state["slot_widget"] = WeakPointer(slot_widget)
     match_slot_look(backpack_slot, slot_widget)
@@ -843,7 +833,7 @@ def refresh_ui() -> None:
         try:
             inject_ui(widget)
         except Exception:  # noqa: BLE001
-            traceback.print_exc()
+            report("refresh_ui failed")
     state["next_icon_scan"] = 0.0
 
 
@@ -860,7 +850,6 @@ def save_inventory() -> None:
         return
     try:
         inv.RequestSaveInventory(INVENTORY_SAVE_SLOT, [], True)
-        logging.misc(f"{LOG} Saved the inventory")
     except Exception:  # noqa: BLE001
         logging.error(f"{LOG} Couldn't save the inventory")
         traceback.print_exc()
@@ -907,7 +896,7 @@ def icon_texture(tier: int, world_context: UObject) -> UObject | None:
         lib = unrealsdk.find_class("KismetRenderingLibrary").ClassDefaultObject
         tex = lib.ImportFileAsTexture2D(world_context, str(path))
     except Exception:  # noqa: BLE001
-        traceback.print_exc()
+        report("icon_texture failed")
         tex = None
     if tex is None:
         logging.error(f"{LOG} Couldn't load the tier {tier + 1} icon")
@@ -956,7 +945,7 @@ def apply_icon(widget: UObject) -> bool:
         if spinner is not None and spinner.GetVisibility() != 1:
             spinner.SetVisibility(1)  # Collapsed
     except Exception:  # noqa: BLE001
-        traceback.print_exc()
+        report("apply_icon failed")
     return True
 
 
@@ -1010,7 +999,7 @@ def match_background(widget: UObject) -> None:
             if (ca.R, ca.G, ca.B, ca.A) != (cb.R, cb.G, cb.B, cb.A):
                 b.SetBrushColor(ca)
         except Exception:  # noqa: BLE001
-            traceback.print_exc()
+            report("match_background failed")
 
 
 def track_icon_widget(widget: UObject) -> None:
@@ -1188,7 +1177,6 @@ def request_reset() -> None:
         return
     reset_pending.value = True
     reset_pending.save()
-    logging.info(f"{LOG} The secure container will be reset to the {TIERS[0][0]} when you load in")
 
 
 def reset_to_first_tier() -> bool:
@@ -1200,7 +1188,6 @@ def reset_to_first_tier() -> bool:
     if item is None:
         return False
     if tier == 0:
-        logging.info(f"{LOG} The secure container is already the {TIERS[0][0]}")
         return True
     if not regrid(inv, item, tier_def(0)):
         logging.warning(
@@ -1209,7 +1196,6 @@ def reset_to_first_tier() -> bool:
         )
         update_station_text("Empty the secure container to reset it")
         return True
-    logging.info(f"{LOG} Reset the secure container to the {TIERS[0][0]}")
     save_inventory()
     reapply_icons()
     refresh_ui()
@@ -1296,7 +1282,7 @@ def spend_cash(invs: list[UObject], amount: int) -> bool:
             if take > 0 and inv.RemoveItemByTag(tag, take):
                 left -= take
         except Exception:  # noqa: BLE001
-            traceback.print_exc()
+            report("spend_cash failed")
     return left <= 0
 
 
@@ -1343,7 +1329,7 @@ def update_station_text(note: str | None = None) -> None:
         station["text"] = (text, hold)
         station["text_option"] = option
     except Exception:  # noqa: BLE001
-        traceback.print_exc()
+        report("update_station_text failed")
 
 
 def make_option(target: UObject) -> UObject | None:
@@ -1482,7 +1468,6 @@ def spawn_station() -> None:
     station["target"] = WeakPointer(target)
     station["option"] = WeakPointer(option)
     update_station_text()
-    logging.info(f"{LOG} Added the upgrade station at ({x:.0f}, {y:.0f}, {z:.0f})")
 
 
 def remove_dropped_containers() -> None:
@@ -1513,7 +1498,6 @@ def remove_dropped_containers() -> None:
                         target.ToggleInteractionTarget(False)
                 except Exception:  # noqa: BLE001
                     pass
-            logging.info(f"{LOG} Hid a dropped secure container")
         except Exception:  # noqa: BLE001
             pass
 
@@ -1527,7 +1511,7 @@ def check_station() -> None:
             try:
                 remove_dropped_containers()
             except Exception:  # noqa: BLE001
-                traceback.print_exc()
+                report("check_station failed")
         update_station_text()
         return
     station["actor"] = station["target"] = station["option"] = None
@@ -1566,7 +1550,6 @@ def upgrade() -> None:
         have = cash_count(invs)
         if have < cost:
             update_station_text(f"Not enough cash ({money(have)} of {money(cost)})")
-            logging.info(f"{LOG} Not enough cash to upgrade: have {money(have)}, need {money(cost)}")
             return
         if not spend_cash(invs, cost):
             logging.error(f"{LOG} Couldn't take the cash for the upgrade")
@@ -1576,7 +1559,6 @@ def upgrade() -> None:
     if not regrid(inv, item, new_def, force=True):
         logging.error(f"{LOG} Couldn't upgrade the secure container")
         return
-    logging.info(f"{LOG} Upgraded the secure container to the {name}")
     save_inventory()
     reapply_icons()
     refresh_ui()
@@ -1674,6 +1656,16 @@ context_guards = [make_context_guard(path) for path in context_paths()]
 # region Tick
 
 alive = [0]
+reported: set[str] = set()
+
+
+def report(what: str) -> None:
+    """Logs an error (with its traceback) the first time it happens, rather than every second."""
+    if what in reported:
+        return
+    reported.add(what)
+    logging.error(f"{LOG} {what}")
+    traceback.print_exc()
 
 
 def tick(generation: int, last: float) -> None:
@@ -1685,18 +1677,16 @@ def tick(generation: int, last: float) -> None:
         try:
             check_inventory()
         except Exception:  # noqa: BLE001
-            logging.error(f"{LOG} Inventory check failed")
-            traceback.print_exc()
+            report("Inventory check failed")
         try:
             check_station()
         except Exception:  # noqa: BLE001
-            logging.error(f"{LOG} Upgrade station check failed")
-            traceback.print_exc()
+            report("Upgrade station check failed")
         for step in (update_def_icons, scan_icon_widgets, reapply_icons):
             try:
                 step()
             except Exception:  # noqa: BLE001
-                traceback.print_exc()
+                report(f"{step.__name__} failed")
     try:
         fix_icons_now()
     except Exception:  # noqa: BLE001

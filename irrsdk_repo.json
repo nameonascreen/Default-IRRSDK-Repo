@@ -6,32 +6,32 @@
     {
       "id": "detection_markers",
       "name": "Detection Markers",
-      "version": "1.4.5",
+      "version": "1.4.6",
       "author": "Claude, screen names",
       "description": "Shows an eye over enemies that are noticing you, and your detection status above the health bar.",
       "download": "dist/detection_markers.sdkmod",
-      "sha256": "316455b388692e5d2f6689cf0b6c0cb361dccbd2f5fed21629dda7db62328c8d",
-      "size": 14245
+      "sha256": "e337c8870af8e92a901b3464e955539cf96377ed7471cf59cdae3d5849a49f29",
+      "size": 13314
     },
     {
       "id": "enhanced_actions",
       "name": "Enhanced Actions",
-      "version": "1.3.7",
+      "version": "1.3.8",
       "author": "Claude, screen names",
       "description": "Do more while moving: reload, swap gear and check your mag while sprinting, and cancel item draws.",
       "download": "dist/enhanced_actions.sdkmod",
-      "sha256": "85c6bfb3e48082ffacd4ef057b6a7ad65fe6f26ee659be0482be918e539ef5ab",
-      "size": 9023
+      "sha256": "3dd53f0f29142ade82248405ec34c22b8d4bb492d2c415c9a2f225db1069477a",
+      "size": 8863
     },
     {
       "id": "inventory_localization_fix",
       "name": "Inventory Localization Fix",
-      "version": "1.1.5",
+      "version": "1.1.6",
       "author": "Claude, screen names",
       "description": "Fixes the inconsistent capitalization of the gear slot titles.",
       "download": "dist/inventory_localization_fix.sdkmod",
-      "sha256": "5081b48dbfaf29edeff3e0a2db627809e77fe107a938750af94bcbca28468ef7",
-      "size": 2468,
+      "sha256": "0e4ee79b138205ef131033103104b2c5dbd7b6f712f73e07cda337113d16c919",
+      "size": 2414,
       "replaces": [
         "gear_title_case"
       ]
@@ -49,12 +49,12 @@
     {
       "id": "secure_container",
       "name": "Secure Container",
-      "version": "1.1.23",
+      "version": "1.1.24",
       "author": "Claude, screen names",
       "description": "A Tarkov-style secure container whose contents are kept when you die. Five tiers, upgraded with cash at a toolbox on the hideout workbench.",
       "download": "dist/secure_container.sdkmod",
-      "sha256": "8623aa648d0d5f8545c0ddda01c395774b50006facd7249c969a29664f4fa4f1",
-      "size": 488568
+      "sha256": "f82151bdab0281154c318496e937cd57a3cafb31cc3502287cc264f6829ade25",
+      "size": 488370
     }
   ]
 }

@@ -1,6 +1,6 @@
 [project]
 name = "secure_container"
-version = "1.1.23"
+version = "1.1.24"
 description = "A Tarkov-style secure container whose contents are kept when you die. Five tiers, upgraded with cash at a toolbox on the hideout workbench."
 authors = [{ name = "Claude" }, { name = "screen names" }]
 requires-python = ">=3.13"
