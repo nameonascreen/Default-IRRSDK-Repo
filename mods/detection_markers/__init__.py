@@ -538,6 +538,20 @@ def update_enemy(enemy: Enemy, player: UObject, now: float, dt: float) -> None:
         # marker for a moment, and nobody gets a meter
         if enemy.detected_at is not None and now - enemy.detected_at < detected_hold.value:
             show_marker(enemy, pawn, 1.0, True)
+        elif (
+            enemy.detected_at is None
+            and enemy.display >= MIN_GAIN
+            and (state.get("detector") is enemy or (spotted and state.get("detector") is None))
+        ):
+            # This enemy's spotting you is what started the fight - finish filling its meter, then
+            # turn it red and hold it like normal
+            state["detector"] = enemy
+            enemy.display += (1.0 - enemy.display) * min(1.0, dt * FILL_EASE * 1.5)
+            if enemy.display > 0.985:  # noqa: PLR2004
+                raise_alert(now, enemy)
+                show_marker(enemy, pawn, 1.0, True)
+            else:
+                show_marker(enemy, pawn, enemy.display, False)
         else:
             enemy.detected_at = None
             enemy.display = 0.0
@@ -570,6 +584,7 @@ def raise_alert(now: float, detector: Enemy | None) -> None:
     state["alerted"] = True
     state["status"] = "combat"
     state["last_sensed"] = now
+    state["detector"] = detector
     for other in state["enemies"].values():
         if other is detector:
             other.display = 1.0
@@ -717,6 +732,7 @@ def evaluate_enemies(now: float, player: UObject) -> None:
     state["status"] = new
     if new == "hidden":
         state["alerted"] = False
+        state["detector"] = None
 
 
 def is_shooting(status: Any) -> bool:
