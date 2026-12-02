@@ -495,6 +495,17 @@ def ensure_glow(pc: UObject) -> bool:
                 unrealsdk.find_class("SceneCaptureComponent2D"), False, unrealsdk.make_struct("Transform"), False,
             ),
         )
+    # Your arms are drawn by the game's first-person rendering, with their own field of view, so
+    # they get their own capture using that field of view
+    arms_target = first(krl.CreateRenderTarget2D(pawn, w, h, 6, color(0, 0, 0, 1), False, False))
+    arms_cut_mat = make_shape_material(pc, arms_target, 1.0, (0.0, 0.0, 0.0)) if arms_target is not None else None
+    arms_capture = None
+    if view_capture is not None and arms_cut_mat is not None:
+        arms_capture = first(
+            pawn.AddComponentByClass(
+                unrealsdk.find_class("SceneCaptureComponent2D"), False, unrealsdk.make_struct("Transform"), False,
+            ),
+        )
     halo_mat = make_shape_material(pc, spread, FAST_HALO_OPACITY)
     # Black silhouette, drawn over white: gives a texture that's white everywhere except where the
     # enemies are - used to cut them out of the halo
@@ -526,6 +537,16 @@ def ensure_glow(pc: UObject) -> bool:
         except Exception:  # noqa: BLE001
             view_capture.K2_DestroyComponent(view_capture)
             view_capture = None
+    if arms_capture is not None:
+        try:
+            if view_capture is None:
+                raise RuntimeError
+            arms_capture.CaptureSource = 5
+            arms_capture.bRenderInMainRenderer = True
+            arms_capture.TextureTarget = arms_target
+        except Exception:  # noqa: BLE001
+            arms_capture.K2_DestroyComponent(arms_capture)
+            arms_capture = None
     if not fast:
         fill_mat = halo_mat = None
         capture.CaptureSource = 0  # Scene colour, with the capture alpha marking where enemies are
@@ -537,7 +558,7 @@ def ensure_glow(pc: UObject) -> bool:
     flags = []
     for name in CAPTURE_FLAGS_OFF:
         flags.append(unrealsdk.make_struct("EngineShowFlagsSetting", ShowFlagName=name, Enabled=False))
-    for cap in (capture, world_capture, view_capture):
+    for cap in (capture, world_capture, view_capture, arms_capture):
         if cap is None:
             continue
         cap.PrimitiveRenderMode = 2  # Only what's in the show-only list
@@ -565,6 +586,8 @@ def ensure_glow(pc: UObject) -> bool:
     state["view_capture"] = WeakPointer(view_capture) if view_capture is not None else None
     state["view_cut"] = WeakPointer(view_cut) if view_capture is not None else None
     state["view_cut_mat"] = WeakPointer(view_cut_mat) if view_capture is not None else None
+    state["arms_capture"] = WeakPointer(arms_capture) if arms_capture is not None else None
+    state["arms_cut_mat"] = WeakPointer(arms_cut_mat) if arms_capture is not None else None
     state["mask_size"] = (w, h)
     state["draws"] = Draws(w, h)
     update_capture_list()
@@ -572,6 +595,7 @@ def ensure_glow(pc: UObject) -> bool:
     widget = make_widget(
         pc, fill_mat or mask, halo_mat or halo, [
             mask, halo, cutout, cutout_mat, fill_copy, world_target, view_target, view_cut, view_cut_mat,
+            arms_target, arms_cut_mat,
             diff_a, diff_b, diff_c, diff_d, occluded, fill_tex, *(diff_mats or ()),
         ],
     )
@@ -707,7 +731,7 @@ def destroy_glow() -> None:
             capture.K2_DestroyComponent(capture)
         except Exception:  # noqa: BLE001
             pass
-    for key in ("world_capture", "view_capture"):
+    for key in ("world_capture", "view_capture", "arms_capture"):
         extra_capture = weak_get(state.get(key))
         if extra_capture is not None:
             try:
@@ -718,7 +742,7 @@ def destroy_glow() -> None:
     for key in (
         "widget", "widget_parent", "capture", "target", "mask", "spread", "halo", "icon_layer", "cutout",
         "cutout_mat", "fill_copy", "world_capture", "world_target", "diff", "diff_mats", "view_capture",
-        "view_cut", "view_cut_mat",
+        "view_cut", "view_cut_mat", "arms_capture", "arms_cut_mat",
     ):
         state[key] = None
     state["pending_mask"] = False
@@ -763,8 +787,14 @@ def update_capture_list() -> None:
     if pawn is not None:
         you = [pawn, *attached_actors(pawn)]
         if view_capture is not None:
+            parts = first_person_parts(you)
+            arms = [part for part in parts if is_first_person_rendered(part)]
             view_capture.ShowOnlyActors = []
-            view_capture.ShowOnlyComponents = first_person_parts(you)
+            view_capture.ShowOnlyComponents = [part for part in parts if not is_first_person_rendered(part)]
+            arms_capture = weak_get(state.get("arms_capture"))
+            if arms_capture is not None:
+                arms_capture.ShowOnlyActors = []
+                arms_capture.ShowOnlyComponents = arms
         if world_capture is not None:
             world_capture.HiddenActors = you
 
@@ -775,7 +805,7 @@ def first_person_parts(actors: list[UObject]) -> list[UObject]:
     hidden from your own view (your head, which sits right on the camera) or switched off (gear
     that's stowed), so they're left out here.
     """
-    primitive = unrealsdk.find_class("PrimitiveComponent")
+    primitive = unrealsdk.find_class("MeshComponent")
     parts: list[UObject] = []
     for actor in actors:
         try:
@@ -788,12 +818,40 @@ def first_person_parts(actors: list[UObject]) -> list[UObject]:
             try:
                 if component is None or component.bOwnerNoSee or component.bHiddenInGame:
                     continue
-                if not component.IsVisible():
+                if not component.IsVisible() or component.Name.startswith("InteractionMesh"):
                     continue
             except Exception:  # noqa: BLE001
                 continue
             parts.append(component)
     return parts
+
+
+def is_first_person_rendered(component: UObject) -> bool:
+    try:
+        return int(component.FirstPersonPrimitiveType) != 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def first_person_fov(pc: UObject) -> float:
+    """The field of view the game draws your arms with (the normal one if it doesn't have its own)."""
+    pawn = pc.Pawn
+    cameras = state.get("fp_cameras")
+    if cameras is None or state.get("fp_cameras_pawn") is not pawn:
+        found = pawn.K2_GetComponentsByClass(unrealsdk.find_class("CameraComponent")) if pawn is not None else []
+        cameras = [WeakPointer(c) for c in (found if not isinstance(found, tuple) else found[0]) if c is not None]
+        state["fp_cameras"] = cameras
+        state["fp_cameras_pawn"] = pawn
+    for weak in cameras:
+        camera = weak()
+        if camera is None:
+            continue
+        try:
+            if camera.IsActive() and camera.bEnableFirstPersonFieldOfView:
+                return float(camera.FirstPersonFieldOfView)
+        except Exception:  # noqa: BLE001
+            continue
+    return pc.PlayerCameraManager.GetFOVAngle()
 
 
 def view_cut_wanted() -> bool:
@@ -994,6 +1052,9 @@ def update_mask(pc: UObject) -> None:
         if view_cut is not None and view_cut_mat is not None and state.get("view_this_frame"):
             cache.krl.ClearRenderTarget2D(pc, view_cut, cache.clear)
             cache.krl.DrawMaterialToRenderTarget(pc, view_cut, view_cut_mat)
+            arms_cut_mat = weak_get(state.get("arms_cut_mat"))
+            if arms_cut_mat is not None:
+                cache.krl.DrawMaterialToRenderTarget(pc, view_cut, arms_cut_mat)
             behind_view.append((view_cut, cache.zero, cache.full, 4))
         build_fill(pc, target, world_target, fill_copy, diff, mats, behind_view)
         cache.krl.ClearRenderTarget2D(pc, cutout, cache.clear)
@@ -1229,6 +1290,11 @@ def update() -> None:
         if state["view_this_frame"]:
             follow_camera(pc, view_capture)
             view_capture.CaptureScene()
+            arms_capture = weak_get(state.get("arms_capture"))
+            if arms_capture is not None:
+                follow_camera(pc, arms_capture)
+                arms_capture.FOVAngle = first_person_fov(pc)
+                arms_capture.CaptureScene()
         stats["captures"] += 1
         if fast:
             state["pending_mask"] = True
