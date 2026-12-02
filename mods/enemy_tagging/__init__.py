@@ -739,6 +739,7 @@ def destroy_glow() -> None:
             except Exception:  # noqa: BLE001
                 pass
     remove_late_hooks()
+    restore_owner_see()
     for key in (
         "widget", "widget_parent", "capture", "target", "mask", "spread", "halo", "icon_layer", "cutout",
         "cutout_mat", "fill_copy", "world_capture", "world_target", "diff", "diff_mats", "view_capture",
@@ -751,6 +752,16 @@ def destroy_glow() -> None:
 
     for tag in state["tags"].values():
         tag.icon_widget = None
+
+
+def restore_owner_see() -> None:
+    for weak in state.pop("owner_see_lifted", []):
+        part = weak()
+        if part is not None:
+            try:
+                part.SetOnlyOwnerSee(True)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def attached_actors(pawn: UObject) -> list[UObject]:
@@ -795,6 +806,17 @@ def update_capture_list() -> None:
             if arms_capture is not None:
                 arms_capture.ShowOnlyActors = []
                 arms_capture.ShowOnlyComponents = arms
+            # Your arms are set to only be seen by you, and the captures don't count as you, so they
+            # never showed up in them. Nobody else ever looks through your eyes, so that's lifted
+            # while anything's tagged (and put back afterwards).
+            fixed = state.setdefault("owner_see_lifted", [])
+            for part in parts:
+                try:
+                    if part.bOnlyOwnerSee:
+                        part.SetOnlyOwnerSee(False)
+                        fixed.append(WeakPointer(part))
+                except Exception:  # noqa: BLE001
+                    continue
         if world_capture is not None:
             world_capture.HiddenActors = you
 
@@ -1249,6 +1271,8 @@ def update() -> None:
     tags = live_tags(now)
     widget = weak_get(state.get("widget"))
     if not tags:
+        if state.get("captured_count"):
+            restore_owner_see()
         state["captured_count"] = 0
         if widget is not None:
             widget.SetVisibility(1)
