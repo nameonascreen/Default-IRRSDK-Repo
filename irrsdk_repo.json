@@ -6,32 +6,32 @@
     {
       "id": "detection_markers",
       "name": "Detection Markers",
-      "version": "1.4.4",
-      "author": "IRRSDK",
+      "version": "1.4.5",
+      "author": "Claude, screen names",
       "description": "Shows an eye over enemies that are noticing you, and your detection status above the health bar.",
       "download": "dist/detection_markers.sdkmod",
-      "sha256": "4b928302aab8d706c3b895948ddd9a34103a6a440e30dd4a63685ca2dddf1c84",
-      "size": 14233
+      "sha256": "316455b388692e5d2f6689cf0b6c0cb361dccbd2f5fed21629dda7db62328c8d",
+      "size": 14245
     },
     {
       "id": "enhanced_actions",
       "name": "Enhanced Actions",
-      "version": "1.3.6",
-      "author": "IRRSDK",
+      "version": "1.3.7",
+      "author": "Claude, screen names",
       "description": "Do more while moving: reload, swap gear and check your mag while sprinting, and cancel item draws.",
       "download": "dist/enhanced_actions.sdkmod",
-      "sha256": "a740d95af3e77c452f486b2fce4d5f29ec6733b07840b4d0ee345d0e15572c10",
-      "size": 9013
+      "sha256": "85c6bfb3e48082ffacd4ef057b6a7ad65fe6f26ee659be0482be918e539ef5ab",
+      "size": 9023
     },
     {
       "id": "inventory_localization_fix",
       "name": "Inventory Localization Fix",
-      "version": "1.1.4",
-      "author": "IRRSDK",
+      "version": "1.1.5",
+      "author": "Claude, screen names",
       "description": "Fixes the inconsistent capitalization of the gear slot titles.",
       "download": "dist/inventory_localization_fix.sdkmod",
-      "sha256": "fee11bcb37d57591b8926535b0d56e2ec3254b327d777b221897c5bed31b8e67",
-      "size": 2457,
+      "sha256": "5081b48dbfaf29edeff3e0a2db627809e77fe107a938750af94bcbca28468ef7",
+      "size": 2468,
       "replaces": [
         "gear_title_case"
       ]
@@ -39,22 +39,22 @@
     {
       "id": "mag_check_counter",
       "name": "Mag Check Counter",
-      "version": "1.2.5",
-      "author": "IRRSDK",
+      "version": "1.2.6",
+      "author": "Claude, screen names",
       "description": "Shows the exact number of rounds left when you check a magazine.",
       "download": "dist/mag_check_counter.sdkmod",
-      "sha256": "3f1a460caa7ed1dbc53f940c81b336d1c5a1bccf909b7307ad9219b0911c7942",
-      "size": 3024
+      "sha256": "531f8b723c7077ed93db0910e924e10a047c8c6d0535efb697eb5b4650c7036e",
+      "size": 3035
     },
     {
       "id": "secure_container",
       "name": "Secure Container",
-      "version": "1.1.22",
-      "author": "IRRSDK",
+      "version": "1.1.23",
+      "author": "Claude, screen names",
       "description": "A Tarkov-style secure container whose contents are kept when you die. Five tiers, upgraded with cash at a toolbox on the hideout workbench.",
       "download": "dist/secure_container.sdkmod",
-      "sha256": "e2c25ecae694d027cbb2ad215b878b9c6e96d90bb18d6ec0921b0817eb9f19e5",
-      "size": 488560
+      "sha256": "8623aa648d0d5f8545c0ddda01c395774b50006facd7249c969a29664f4fa4f1",
+      "size": 488568
     }
   ]
 }
