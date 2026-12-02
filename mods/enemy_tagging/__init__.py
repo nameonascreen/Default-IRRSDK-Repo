@@ -22,6 +22,7 @@ import unrealsdk
 from keybinds.keybinds import run_on_game_thread
 from mods_base import SpinnerOption, build_mod, keybind
 from unrealsdk import logging
+from unrealsdk.hooks import Type, add_hook, remove_hook
 from unrealsdk.unreal import UObject, WeakPointer, WrappedStruct
 
 LOG = "[Enemy Tagging]"
@@ -52,6 +53,11 @@ FAST_HALO_RINGS = ((0.75, 0.3), (1.5, 0.12), (2.25, 0.05))
 FAST_HALO_OPACITY = 0.85
 # The fast glow's fill (drawn by a material, which comes out stronger for the same value)
 FAST_FILL_OPACITY = 0.07
+# Enemies count as behind a wall when none of these points on them (cm above their middle) can be
+# seen, rechecked this often (s)
+SIGHT_HEIGHTS = (70.0, 20.0, -50.0)
+SIGHT_RECHECK = 0.1
+LATE_HOOK_LIMIT = 6
 CAPTURE_FLAGS_OFF = (
     "Lighting",
     "GlobalIllumination",
@@ -138,6 +144,9 @@ class Tag:
         self.expires = expires
         self.icon_widget: WeakPointer | None = None
         self.icon_checked = False
+        # Whether a wall's between you and them (only then is their body filled in)
+        self.hidden = False
+        self.next_sight = 0.0
 
 
 state: dict[str, Any] = {
@@ -154,7 +163,7 @@ state: dict[str, Any] = {
 alive = [0]
 reported: set[str] = set()
 # Counters, for diagnosing
-stats = {"ticks": 0, "captures": 0, "draws": 0}
+stats = {"ticks": 0, "captures": 0, "draws": 0, "late": 0, "early": 0}
 
 
 # region Helpers
@@ -267,15 +276,15 @@ def aimed_enemy(pc: UObject) -> UObject | None:
     return best[1] if best is not None else None
 
 
-def in_sight(pc: UObject, origin: Any, pawn: UObject) -> bool:
-    """Whether nothing solid is between the camera and the enemy."""
+def in_sight(pc: UObject, origin: Any, pawn: UObject, height: float = 30.0) -> bool:
+    """Whether nothing solid is between the camera and the enemy (at a height above their middle)."""
     try:
         target = pawn.K2_GetActorLocation()
         lib = unrealsdk.find_class("KismetSystemLibrary").ClassDefaultObject
         result = lib.LineTraceSingle(
             pc,
             origin,
-            unrealsdk.make_struct("Vector", X=target.X, Y=target.Y, Z=target.Z + 30),
+            unrealsdk.make_struct("Vector", X=target.X, Y=target.Y, Z=target.Z + height),
             0,  # Visibility
             False,
             [pc.Pawn],
@@ -445,32 +454,56 @@ def ensure_glow(pc: UObject) -> bool:
     # The fill shows a copy of the capture made alongside the halo, so both are from the same frame
     # (the capture itself can be a frame newer, which made the halo slip off the silhouette)
     fill_copy = first(krl.CreateRenderTarget2D(pawn, w, h, 2, color(0, 0, 0, 0), False, False))
-    fill_mat = make_shape_material(pc, fill_copy, FAST_FILL_OPACITY) if fill_copy is not None else None
+    # The fill only covers enemies behind walls: a second depth capture of just those, copied
+    # alongside the rest so it's from the same frame
+    hidden_target = first(krl.CreateRenderTarget2D(pawn, w, h, 6, color(0, 0, 0, 1), False, False))
+    hidden_copy = first(krl.CreateRenderTarget2D(pawn, w, h, 2, color(0, 0, 0, 0), False, False))
+    hidden_capture = first(
+        pawn.AddComponentByClass(
+            unrealsdk.find_class("SceneCaptureComponent2D"), False, unrealsdk.make_struct("Transform"), False,
+        ),
+    )
+    fill_mat = make_shape_material(pc, hidden_copy, FAST_FILL_OPACITY) if hidden_copy is not None else None
     halo_mat = make_shape_material(pc, spread, FAST_HALO_OPACITY)
     # Black silhouette, drawn over white: gives a texture that's white everywhere except where the
     # enemies are - used to cut them out of the halo
     cutout_mat = make_shape_material(pc, fill_copy, 1.0, (0.0, 0.0, 0.0)) if fill_copy is not None else None
     cutout = first(krl.CreateRenderTarget2D(pawn, w, h, 2, color(1, 1, 1, 1), False, False))
-    fast = fill_mat is not None and halo_mat is not None and cutout_mat is not None and cutout is not None
+    fast = (
+        fill_mat is not None
+        and halo_mat is not None
+        and cutout_mat is not None
+        and cutout is not None
+        and hidden_target is not None
+        and hidden_capture is not None
+    )
     if fast:
         try:
-            capture.CaptureSource = 5
-            capture.bRenderInMainRenderer = True
+            for cap in (capture, hidden_capture):
+                cap.CaptureSource = 5
+                cap.bRenderInMainRenderer = True
+            hidden_capture.TextureTarget = hidden_target
         except Exception:  # noqa: BLE001
             fast = False
     if not fast:
         fill_mat = halo_mat = None
         capture.CaptureSource = 0  # Scene colour, with the capture alpha marking where enemies are
-    capture.PrimitiveRenderMode = 2  # Only what's in the show-only list
-    capture.bCaptureEveryFrame = False
-    capture.bCaptureOnMovement = False
-    capture.bAlwaysPersistRenderingState = True
+        if hidden_capture is not None:
+            hidden_capture.K2_DestroyComponent(hidden_capture)
+            hidden_capture = None
     # Only the silhouette matters - skip lighting, shadows, GI, post processing and the rest, which
     # would otherwise make the capture cost nearly as much as the main view
     flags = []
     for name in CAPTURE_FLAGS_OFF:
         flags.append(unrealsdk.make_struct("EngineShowFlagsSetting", ShowFlagName=name, Enabled=False))
-    capture.ShowFlagSettings = flags
+    for cap in (capture, hidden_capture):
+        if cap is None:
+            continue
+        cap.PrimitiveRenderMode = 2  # Only what's in the show-only list
+        cap.bCaptureEveryFrame = False
+        cap.bCaptureOnMovement = False
+        cap.bAlwaysPersistRenderingState = True
+        cap.ShowFlagSettings = flags
     state["capture"] = WeakPointer(capture)
     state["target"] = WeakPointer(target)
     state["mask"] = WeakPointer(mask)
@@ -480,14 +513,21 @@ def ensure_glow(pc: UObject) -> bool:
     state["cutout"] = WeakPointer(cutout) if cutout is not None else None
     state["fill_copy"] = WeakPointer(fill_copy) if fill_copy is not None else None
     state["cutout_mat"] = WeakPointer(cutout_mat) if cutout_mat is not None else None
+    state["hidden_capture"] = WeakPointer(hidden_capture) if hidden_capture is not None else None
+    state["hidden_target"] = WeakPointer(hidden_target) if hidden_target is not None else None
+    state["hidden_copy"] = WeakPointer(hidden_copy) if hidden_copy is not None else None
+    state["hidden_count"] = -1
     state["mask_size"] = (w, h)
     state["draws"] = Draws(w, h)
     update_capture_list()
 
-    widget = make_widget(pc, fill_mat or mask, halo_mat or halo, [mask, halo, cutout, cutout_mat, fill_copy])
+    widget = make_widget(
+        pc, fill_mat or mask, halo_mat or halo, [mask, halo, cutout, cutout_mat, fill_copy, hidden_target, hidden_copy],
+    )
     if widget is None:
         return False
     state["widget"] = WeakPointer(widget)
+    add_late_hooks()
     return True
 
 
@@ -616,8 +656,19 @@ def destroy_glow() -> None:
             capture.K2_DestroyComponent(capture)
         except Exception:  # noqa: BLE001
             pass
-    for key in ("widget", "widget_parent", "capture", "target", "mask", "spread", "halo", "icon_layer", "cutout", "cutout_mat", "fill_copy"):
+    hidden_capture = weak_get(state.get("hidden_capture"))
+    if hidden_capture is not None:
+        try:
+            hidden_capture.K2_DestroyComponent(hidden_capture)
+        except Exception:  # noqa: BLE001
+            pass
+    remove_late_hooks()
+    for key in (
+        "widget", "widget_parent", "capture", "target", "mask", "spread", "halo", "icon_layer", "cutout",
+        "cutout_mat", "fill_copy", "hidden_capture", "hidden_target", "hidden_copy",
+    ):
         state[key] = None
+    state["pending_mask"] = False
     state["glow_images"] = []
     state.pop("captured_rot", None)
 
@@ -652,6 +703,43 @@ def update_capture_list() -> None:
             actors.append(pawn)
             actors.extend(attached_actors(pawn))
     capture.ShowOnlyActors = actors
+    update_hidden_list()
+
+
+def update_hidden_list() -> None:
+    """The second capture only shows the enemies that are behind walls (they get the fill)."""
+    capture = weak_get(state.get("hidden_capture"))
+    if capture is None:
+        return
+    actors: list[UObject] = []
+    for tag in state["tags"].values():
+        pawn = weak_get(tag.pawn)
+        if pawn is not None and tag.hidden:
+            actors.append(pawn)
+            actors.extend(attached_actors(pawn))
+    capture.ShowOnlyActors = actors
+
+
+def update_hidden(pc: UObject, tags: list[Tag], now: float) -> int:
+    """
+    Rechecks (a few times a second) which tagged enemies are behind walls: hidden if nothing of
+    them - head, chest or legs - can be seen. Returns how many are hidden.
+    """
+    origin = pc.PlayerCameraManager.GetCameraLocation()
+    changed = False
+    for tag in tags:
+        if now >= tag.next_sight:
+            tag.next_sight = now + SIGHT_RECHECK
+            pawn = weak_get(tag.pawn)
+            if pawn is None:
+                continue
+            hidden = not any(in_sight(pc, origin, pawn, height) for height in SIGHT_HEIGHTS)
+            if hidden != tag.hidden:
+                tag.hidden = hidden
+                changed = True
+    if changed:
+        update_hidden_list()
+    return sum(1 for tag in tags if tag.hidden)
 
 
 def follow_camera(pc: UObject, capture: UObject) -> None:
@@ -660,6 +748,66 @@ def follow_camera(pc: UObject, capture: UObject) -> None:
     capture.K2_SetWorldLocationAndRotation(
         cam.GetCameraLocation(), cam.GetCameraRotation(), False, unrealsdk.make_struct("HitResult"), False,
     )
+
+
+# The glow textures are built from the captures, which the engine renders along with the main
+# view - after the mod's per-frame update. Built in that update, they'd be made from the previous
+# frame's capture and trail a frame behind. So they're built later, when the HUD's widgets tick
+# (after the frame's view has been sent off to render); if that doesn't happen, the next update
+# builds them instead.
+LATE_HOOK_ID = "enemy_tagging_late_build"
+late_hooks: list[str] = []
+
+
+def on_late_tick(*_: Any) -> None:
+    if not state.get("pending_mask"):
+        return
+    state["pending_mask"] = False
+    pc = find_controller()
+    if pc is None:
+        return
+    try:
+        update_mask(pc)
+        stats["late"] += 1
+    except Exception:  # noqa: BLE001
+        report("Couldn't build the glow")
+
+
+def add_late_hooks() -> None:
+    """Hooks the Tick of the live HUD widgets that have one (a few, in case some are hidden)."""
+    remove_late_hooks()
+    user_widget = unrealsdk.find_class("UserWidget")
+    seen: set[str] = set()
+    for widget in unrealsdk.find_all("UserWidget", exact=False):
+        if len(late_hooks) >= LATE_HOOK_LIMIT:
+            break
+        try:
+            if widget.Name.startswith("Default__") or not widget._path_name().startswith("/Engine/Transient"):
+                continue
+            cls = widget.Class
+            path = cls._path_name()
+            if path in seen:
+                continue
+            seen.add(path)
+            func = cls._find("Tick")
+            if func is None or func.Outer == user_widget or not widget.IsVisible():
+                continue
+            name = func._path_name()
+            if name in late_hooks:
+                continue
+            add_hook(name, Type.POST, LATE_HOOK_ID, on_late_tick)
+            late_hooks.append(name)
+        except Exception:  # noqa: BLE001
+            continue
+
+
+def remove_late_hooks() -> None:
+    for name in late_hooks:
+        try:
+            remove_hook(name, Type.POST, LATE_HOOK_ID)
+        except Exception:  # noqa: BLE001
+            pass
+    late_hooks.clear()
 
 
 class Draws:
@@ -750,6 +898,12 @@ def update_mask(pc: UObject) -> None:
             destroy_glow()
             return
         draw_to(pc, fill_copy, [(target, cache.zero, cache.full)], clear=cache.black, blend=3)
+        hidden_target, hidden_copy = weak_get(state.get("hidden_target")), weak_get(state.get("hidden_copy"))
+        if hidden_target is None or hidden_copy is None:
+            destroy_glow()
+            return
+        if state.get("hidden_count", 0) > 0:
+            draw_to(pc, hidden_copy, [(hidden_target, cache.zero, cache.full)], clear=cache.black, blend=3)
         cache.krl.ClearRenderTarget2D(pc, cutout, cache.clear)
         cache.krl.DrawMaterialToRenderTarget(pc, cutout, cutout_mat)
         draw_to(pc, spread, [(fill_copy, offset, strength) for offset, strength in cache.spread_add],
@@ -908,14 +1062,33 @@ def update() -> None:
         weak_get(state["widget"]).SetVisibility(1)
         return
     layer = weak_get(state["widget"])
+    if state.get("pending_mask"):
+        # The late build didn't happen last frame - do it now
+        state["pending_mask"] = False
+        update_mask(pc)
+        stats["early"] += 1
+    fast = state.get("fast")
+    hidden = update_hidden(pc, tags, now) if fast else len(tags)
+    state["hidden_count"] = hidden
+    images = state.get("glow_images", [])
+    if images and images[0]() is not None:
+        # The fill (only shown while an enemy's behind a wall)
+        images[0]().SetVisibility(3 if hidden else 1)
     state["frame"] = state.get("frame", 0) + 1
     if state["frame"] % CAPTURE_EVERY == 0 or "captured_rot" not in state:
         # Captured right here, with the camera as it is now, rather than by the engine at some
         # point in the frame - otherwise the glow trails a frame or two behind
         follow_camera(pc, capture)
         capture.CaptureScene()
+        hidden_capture = weak_get(state.get("hidden_capture"))
+        if hidden and hidden_capture is not None:
+            follow_camera(pc, hidden_capture)
+            hidden_capture.CaptureScene()
         stats["captures"] += 1
-        update_mask(pc)
+        if fast:
+            state["pending_mask"] = True
+        else:
+            update_mask(pc)
         cam = pc.PlayerCameraManager
         rot = cam.GetCameraRotation()
         state["captured_rot"] = (rot.Pitch, rot.Yaw, cam.GetFOVAngle())
