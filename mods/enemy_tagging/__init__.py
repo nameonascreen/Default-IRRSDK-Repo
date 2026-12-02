@@ -221,23 +221,69 @@ def in_sight(pc: UObject, origin: Any, pawn: UObject) -> bool:
         return True
 
 
-@hook(LASER_EVENT, Type.POST)
-def on_laser(obj: UObject, _args: WrappedStruct, _ret: Any, _func: BoundFunction) -> None:
+def try_tag(source: str) -> None:
     now = time.monotonic()
+    logging.dev_warning(f"{LOG} press from {source}")
     if now - state["last_press"] < PRESS_DEBOUNCE:
         return
     try:
         pc = find_controller()
-        if pc is None or obj.Owner != pc.Pawn:
+        if pc is None or not holding_binoculars(pc):
             return
         state["last_press"] = now
         pawn = aimed_enemy(pc)
+        logging.dev_warning(f"{LOG} aimed at {pawn.Name if pawn is not None else None}")
         if pawn is None:
             return
         state["tags"][pawn._path_name()] = Tag(pawn, tag_expiry(now))
         update_capture_list()
     except Exception:  # noqa: BLE001
         report("Couldn't tag an enemy")
+
+
+def holding_binoculars(pc: UObject) -> bool:
+    for binoculars in unrealsdk.find_all("BP_M1050_LRF_Binoculars_C", exact=False):
+        if binoculars.Name.startswith("Default__") or binoculars.Owner != pc.Pawn:
+            continue
+        try:
+            if binoculars.WasRecentlyRendered(0.5):
+                return True
+        except Exception:  # noqa: BLE001
+            return True
+    return False
+
+
+# The attachments button goes through one of these, depending on what's held - all of them are
+# watched, and a press only counts while the binoculars are out
+@hook(LASER_EVENT, Type.POST)
+def on_laser(_obj: UObject, _args: WrappedStruct, _ret: Any, _func: BoundFunction) -> None:
+    try_tag("laser")
+
+
+@hook(
+    "/Game/Blueprints/SimpleGameplayAbilitySystem/Abilities/SGA_ToggleTacticalAttachment.SGA_ToggleTacticalAttachment_C:ActivateAbility",
+    Type.POST,
+)
+def on_toggle_tactical(_obj: UObject, _args: WrappedStruct, _ret: Any, _func: BoundFunction) -> None:
+    try_tag("toggle tactical")
+
+
+@hook(
+    "/Game/Blueprints/SimpleGameplayAbilitySystem/Abilities/SGA_LaserDesignate.SGA_LaserDesignate_C:CommitAbility",
+    Type.POST,
+)
+def on_designate(_obj: UObject, _args: WrappedStruct, _ret: Any, _func: BoundFunction) -> None:
+    try_tag("laser designate")
+
+
+@hook("/Script/Test_C.WeaponComponent:ToggleAllTacticalAttachments", Type.POST)
+def on_toggle_all(_obj: UObject, _args: WrappedStruct, _ret: Any, _func: BoundFunction) -> None:
+    try_tag("toggle all tactical")
+
+
+@hook("/Script/Test_C.WeaponComponent:CycleTacticalOption", Type.POST)
+def on_cycle_tactical(_obj: UObject, _args: WrappedStruct, _ret: Any, _func: BoundFunction) -> None:
+    try_tag("cycle tactical")
 
 
 def live_tags(now: float) -> list[Tag]:
