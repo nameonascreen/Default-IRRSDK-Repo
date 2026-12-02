@@ -97,7 +97,7 @@ show_status = BoolOption(
     True,
     description=(
         "Shows your detection status above the health bar: [IN COMBAT] while an enemy is fighting you, "
-        "[SEARCHING] while enemies are hunting for you, and [HIDDEN] when none are after you. "
+        "[SEARCHING] while enemies are searching for you, and [HIDDEN] otherwise. "
         "Detection meters only show while you're hidden."
     ),
 )
@@ -619,9 +619,8 @@ def evaluate_enemies(now: float, player: UObject) -> None:
     Works out what the enemies are doing about you, a few times a second:
     - in combat: an enemy after you can see you, can shoot you, only just lost sight of you, or
       has just shot at you / been hit by you
-    - searching: an enemy is still after you (not at peace, you're its target) or searching for
-      you, but isn't fighting
-    - hidden: no enemy is after you
+    - searching: an enemy is running a search for you, but isn't fighting
+    - hidden: no enemy is fighting or searching for you (some may still be on alert)
     """
     if now < state.get("next_evaluate", 0.0):
         return
@@ -681,7 +680,9 @@ def evaluate_enemies(now: float, player: UObject) -> None:
             )
             if fighting:
                 combat += 1
-            elif after_you or is_searching:
+            elif is_searching:
+                # Only enemies actually running a search for you count - one that's merely still
+                # on alert (not at peace) somewhere far off doesn't
                 searching += 1
 
             if write_debug:
@@ -693,7 +694,7 @@ def evaluate_enemies(now: float, player: UObject) -> None:
                     f"visT={perception.TimeIsVisibleChanged:.1f} lost={lost_for} "
                     f"search={is_searching} shoot={shoot_status} shootable={shootable} seen={seen_raw} "
                     f"shot={shot_raw} hurt={hurt_raw} gunfire={gunfire} "
-                    f"-> {'FIGHT' if fighting else ('HUNT' if after_you or is_searching else '-')}",
+                    f"-> {'FIGHT' if fighting else ('SEARCH' if is_searching else ('ALERT' if after_you else '-'))}",
                 )
         except Exception as ex:  # noqa: BLE001
             if write_debug:
