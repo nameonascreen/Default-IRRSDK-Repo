@@ -31,6 +31,8 @@ AIM_ANGLE = 2.0
 AIM_RADIUS = 1.2
 MAX_RANGE = 1500.0  # m
 PRESS_DEBOUNCE = 0.4
+# How far into aiming down sights you have to be (0-1)
+ADS_THRESHOLD = 0.8
 
 GLOW_COLOR = (1.0, 0.12, 0.08)
 # The capture renders at this fraction of the screen's resolution
@@ -320,8 +322,31 @@ def holding_binoculars() -> bool:
     ),
 )
 def tag_key() -> None:
-    if holding_binoculars():
+    if holding_binoculars() and aiming():
         try_tag()
+
+
+def aiming() -> bool:
+    """Whether the player is aiming down sights (looking through the binoculars)."""
+    pc = find_controller()
+    if pc is None:
+        return False
+    ads_cls = unrealsdk.find_class("FirstPersonWeaponADS")
+    found = False
+    for actor in (pc.Pawn, *attached_actors(pc.Pawn)):
+        try:
+            for ads in actor.K2_GetComponentsByClass(ads_cls):
+                found = True
+                if ads.AimAlpha > ADS_THRESHOLD:
+                    return True
+        except Exception:  # noqa: BLE001
+            continue
+    if not found:
+        if "no ads" not in reported:
+            reported.add("no ads")
+            logging.warning(f"{LOG} Couldn't find the aiming component - tagging without needing to aim")
+        return True
+    return False
 
 
 def live_tags(now: float) -> list[Tag]:
