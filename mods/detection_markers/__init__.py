@@ -3,8 +3,9 @@ Detection Markers - shows an eye over enemies that are noticing you, filling up 
 
 Each enemy's target tracker keeps perception data for everything it knows about, including a gain
 value that climbs while it's gaining sight of you. At about 0.5 the enemy has spotted you. The
-marker fills amber while the enemy is noticing you, and turns red once it has spotted you. It
-fades out as the enemy loses track of you.
+marker fills (smoothly) amber while the enemy is noticing you, turns red once it's full, stays up
+for a moment, then goes away. It drains if the enemy loses sight of you before then. Enemies that
+already know about you don't get a marker, until they've lost track of you for a while.
 
 How it works:
 - The enemy list is refreshed every couple of seconds; each enemy's perception of you is read every
@@ -25,7 +26,7 @@ from typing import Any
 
 import unrealsdk
 from keybinds.keybinds import run_on_game_thread
-from mods_base import BoolOption, SliderOption, build_mod
+from mods_base import SliderOption, build_mod
 from unrealsdk import logging
 from unrealsdk.unreal import UObject, WeakPointer
 
@@ -43,6 +44,11 @@ MIN_GAIN = 0.01
 MARKER_HEIGHT = 115.0
 MARKER_SIZE = 40.0
 MAX_TRACKED = 24
+# How quickly the shown fill catches up with the real one (fraction of the gap closed per second)
+FILL_EASE = 8.0
+# An alerted enemy that hasn't sensed you for this long has lost track of you, and can get a meter
+# again
+FORGET_TIME = 20.0
 ENEMY_REFRESH = 2.0
 CONTROLLER_RESCAN = 15.0
 
@@ -60,10 +66,16 @@ max_distance = SliderOption(
     is_integer=True,
     description="Enemies further away than this (in metres) don't get a marker.",
 )
-show_spotted = BoolOption(
-    "Show When Spotted",
-    True,
-    description="Keep showing a red marker once an enemy has fully spotted you.",
+detected_hold = SliderOption(
+    "Detected Display Time",
+    1.5,
+    0,
+    5,
+    0.5,
+    description=(
+        "How long (in seconds) the red marker stays up after an enemy has fully detected you. "
+        "Enemies that already know about you don't get a marker."
+    ),
 )
 
 
@@ -75,6 +87,12 @@ class Enemy:
         self.widget: WeakPointer | None = None
         self.shown = False
         self.last: tuple[float, bool] | None = None
+        # The fill being shown, eased toward the enemy's actual detection progress
+        self.display = 0.0
+        # Set once the enemy has fully detected you - no more meters until it loses track of you
+        self.alerted = False
+        self.detected_at: float | None = None
+        self.lost_since: float | None = None
 
 
 state: dict[str, Any] = {
@@ -221,7 +239,7 @@ def set_marker(enemy: Enemy, fill: float, spotted: bool) -> None:
     comp = weak_get(enemy.comp)
     if widget is None or comp is None:
         return
-    key = (round(fill, 2), spotted)
+    key = (round(fill, 3), spotted)
     if not enemy.shown:
         comp.SetVisibility(True, False)
         enemy.shown = True
@@ -308,7 +326,7 @@ def refresh_enemies(player: UObject) -> None:
             destroy_marker(enemy)
 
 
-def update_enemy(enemy: Enemy, player: UObject) -> None:
+def update_enemy(enemy: Enemy, player: UObject, now: float, dt: float) -> None:
     pawn = weak_get(enemy.pawn)
     tracker = weak_get(enemy.tracker)
     if pawn is None or tracker is None or pawn.Controller is None:
@@ -321,25 +339,61 @@ def update_enemy(enemy: Enemy, player: UObject) -> None:
     if target is not None:
         perception = target.TargetData.SenseState.Perception
         gain, visible = perception.GainValue, perception.bVisible
-
     spotted = visible or gain >= SPOTTED_GAIN
-    if gain < MIN_GAIN and not visible:
-        hide_marker(enemy)
+
+    if enemy.alerted:
+        # Already knows about you - only the red marker right after detection, then nothing
+        if gain < MIN_GAIN and not visible:
+            if enemy.lost_since is None:
+                enemy.lost_since = now
+            elif now - enemy.lost_since > FORGET_TIME:
+                enemy.alerted = False
+                enemy.detected_at = None
+                enemy.display = 0.0
+        else:
+            enemy.lost_since = None
+        if enemy.detected_at is not None and now - enemy.detected_at < detected_hold.value:
+            show_marker(enemy, pawn, 1.0, True)
+        else:
+            hide_marker(enemy)
         return
-    if spotted and not show_spotted.value:
-        hide_marker(enemy)
-        return
-    if distance_m(pawn, player) > max_distance.value:
+
+    if spotted and enemy.display < MIN_GAIN:
+        # Already aware of you without ever noticing you first (e.g. told by a squadmate)
+        enemy.alerted = True
+        enemy.detected_at = None
         hide_marker(enemy)
         return
 
+    goal = 1.0 if spotted else min(gain / SPOTTED_GAIN, 1.0)
+    enemy.display += (goal - enemy.display) * min(1.0, dt * FILL_EASE)
+    if spotted and enemy.display > 0.985:
+        # Fully detected: red, held for a moment
+        enemy.display = 1.0
+        enemy.alerted = True
+        enemy.detected_at = now
+        enemy.lost_since = None
+        show_marker(enemy, pawn, 1.0, True)
+        return
+
+    if enemy.display < MIN_GAIN and goal < MIN_GAIN:
+        enemy.display = 0.0
+        hide_marker(enemy)
+        return
+    show_marker(enemy, pawn, enemy.display, False)
+
+
+def show_marker(enemy: Enemy, pawn: UObject, fill: float, detected: bool) -> None:
+    player = find_player()
+    if player is None or distance_m(pawn, player) > max_distance.value:
+        hide_marker(enemy)
+        return
     if weak_get(enemy.comp) is None and not make_marker(enemy, pawn):
         return
-    fill = 1.0 if spotted else min(gain / SPOTTED_GAIN, 1.0)
-    set_marker(enemy, fill, spotted)
+    set_marker(enemy, fill, detected)
 
 
-def update() -> None:
+def update(dt: float) -> None:
     player = find_player()
     if player is None:
         if state["enemies"]:
@@ -354,7 +408,7 @@ def update() -> None:
         refresh_enemies(player)
     for enemy in list(state["enemies"].values()):
         try:
-            update_enemy(enemy, player)
+            update_enemy(enemy, player, now, dt)
         except Exception:  # noqa: BLE001
             if not state.get("warned"):
                 state["warned"] = True
@@ -363,16 +417,18 @@ def update() -> None:
             hide_marker(enemy)
 
 
-def tick(generation: int) -> None:
+def tick(generation: int, last: float) -> None:
     if generation != alive[0]:
         return
+    now = time.monotonic()
+    dt = min(now - last, 0.25) if last else 0.0
     try:
-        update()
+        update(dt)
     except Exception:  # noqa: BLE001
         logging.error(f"{LOG} Update failed")
         traceback.print_exc()
         state["next_refresh"] = time.monotonic() + 5.0
-    run_on_game_thread(lambda: tick(generation))
+    run_on_game_thread(lambda: tick(generation, now))
 
 
 # endregion
@@ -383,7 +439,7 @@ def on_enable() -> None:
     alive[0] += 1
     generation = alive[0]
     state["next_refresh"] = 0.0
-    run_on_game_thread(lambda: tick(generation))
+    run_on_game_thread(lambda: tick(generation, 0.0))
 
 
 def on_disable() -> None:
