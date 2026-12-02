@@ -44,10 +44,12 @@ PRESS_DEBOUNCE = 0.4
 GLOW_COLOR = (1.0, 0.12, 0.08)
 # The capture renders at this fraction of the screen's resolution
 CAPTURE_SCALE = 0.4
-# Halo: rings of copies at these offsets (screen pixels), each this bright
-HALO_RINGS = ((2.0, 0.07), (5.0, 0.035))
-HALO_DIRECTIONS = 8
-FILL_INTENSITY = 0.12
+# Halo: the silhouette spread outwards in rings at these offsets (capture pixels - the capture is
+# smaller than the screen), each ring this strong, so it fades out with distance
+HALO_RINGS = ((1.5, 1.0), (3.0, 0.6), (5.0, 0.3), (7.5, 0.12))
+HALO_DIRECTIONS = 12
+HALO_OPACITY = 0.95
+FILL_OPACITY = 0.3
 CAPTURE_FLAGS_OFF = (
     "Lighting",
     "GlobalIllumination",
@@ -262,69 +264,36 @@ def in_sight(pc: UObject, origin: Any, pawn: UObject) -> bool:
         return True
 
 
-def try_tag(source: str) -> None:
+def try_tag() -> None:
     now = time.monotonic()
-    logging.dev_warning(f"{LOG} press from {source}")
     if now - state["last_press"] < PRESS_DEBOUNCE:
         return
     try:
         pc = find_controller()
-        if pc is None or not holding_binoculars(pc):
+        if pc is None:
             return
         state["last_press"] = now
         pawn = aimed_enemy(pc)
-        logging.dev_warning(f"{LOG} aimed at {pawn.Name if pawn is not None else None}")
         if pawn is None:
             return
-        state["tags"][pawn._path_name()] = Tag(pawn, tag_expiry(now))
+        key = pawn._path_name()
+        existing = state["tags"].get(key)
+        if existing is not None:
+            # Tagging again just restarts the timer
+            existing.expires = tag_expiry(now)
+            return
+        state["tags"][key] = Tag(pawn, tag_expiry(now))
         update_capture_list()
     except Exception:  # noqa: BLE001
         report("Couldn't tag an enemy")
 
 
-def holding_binoculars(pc: UObject) -> bool:
-    for binoculars in unrealsdk.find_all("BP_M1050_LRF_Binoculars_C", exact=False):
-        if binoculars.Name.startswith("Default__") or binoculars.Owner != pc.Pawn:
-            continue
-        try:
-            if binoculars.WasRecentlyRendered(0.5):
-                return True
-        except Exception:  # noqa: BLE001
-            return True
-    return False
-
-
-# The attachments button goes through one of these, depending on what's held - all of them are
-# watched, and a press only counts while the binoculars are out
+# The attachments button switches the binoculars' laser rangefinder, which runs this
 @hook(LASER_EVENT, Type.POST)
-def on_laser(_obj: UObject, _args: WrappedStruct, _ret: Any, _func: BoundFunction) -> None:
-    try_tag("laser")
-
-
-@hook(
-    "/Game/Blueprints/SimpleGameplayAbilitySystem/Abilities/SGA_ToggleTacticalAttachment.SGA_ToggleTacticalAttachment_C:ActivateAbility",
-    Type.POST,
-)
-def on_toggle_tactical(_obj: UObject, _args: WrappedStruct, _ret: Any, _func: BoundFunction) -> None:
-    try_tag("toggle tactical")
-
-
-@hook(
-    "/Game/Blueprints/SimpleGameplayAbilitySystem/Abilities/SGA_LaserDesignate.SGA_LaserDesignate_C:CommitAbility",
-    Type.POST,
-)
-def on_designate(_obj: UObject, _args: WrappedStruct, _ret: Any, _func: BoundFunction) -> None:
-    try_tag("laser designate")
-
-
-@hook("/Script/Test_C.WeaponComponent:ToggleAllTacticalAttachments", Type.POST)
-def on_toggle_all(_obj: UObject, _args: WrappedStruct, _ret: Any, _func: BoundFunction) -> None:
-    try_tag("toggle all tactical")
-
-
-@hook("/Script/Test_C.WeaponComponent:CycleTacticalOption", Type.POST)
-def on_cycle_tactical(_obj: UObject, _args: WrappedStruct, _ret: Any, _func: BoundFunction) -> None:
-    try_tag("cycle tactical")
+def on_laser(obj: UObject, _args: WrappedStruct, _ret: Any, _func: BoundFunction) -> None:
+    pc = find_controller()
+    if pc is not None and obj.Owner == pc.Pawn:
+        try_tag()
 
 
 def live_tags(now: float) -> list[Tag]:
@@ -371,13 +340,16 @@ def ensure_glow(pc: UObject) -> bool:
     w, h = max(64, int(vx * CAPTURE_SCALE)), max(64, int(vy * CAPTURE_SCALE))
     krl = unrealsdk.find_class("KismetRenderingLibrary").ClassDefaultObject
     target = first(krl.CreateRenderTarget2D(pawn, w, h, 6, color(0, 0, 0, 1), False, False))  # RGBA16f
-    mask = first(krl.CreateRenderTarget2D(pawn, w, h, 2, color(*GLOW_COLOR, 0), False, False))  # RGBA8
+    # Only the alpha of these matters - the colour comes from the HUD images' tint
+    mask = first(krl.CreateRenderTarget2D(pawn, w, h, 2, color(1, 1, 1, 0), False, False))  # RGBA8
+    spread = first(krl.CreateRenderTarget2D(pawn, w, h, 2, color(1, 1, 1, 1), False, False))
+    halo = first(krl.CreateRenderTarget2D(pawn, w, h, 2, color(1, 1, 1, 0), False, False))
     capture = first(
         pawn.AddComponentByClass(
             unrealsdk.find_class("SceneCaptureComponent2D"), False, unrealsdk.make_struct("Transform"), False,
         ),
     )
-    if target is None or mask is None or capture is None:
+    if target is None or mask is None or spread is None or halo is None or capture is None:
         return False
     capture.TextureTarget = target
     capture.CaptureSource = 0  # Scene colour, with the capture alpha marking where enemies are
@@ -394,10 +366,12 @@ def ensure_glow(pc: UObject) -> bool:
     state["capture"] = WeakPointer(capture)
     state["target"] = WeakPointer(target)
     state["mask"] = WeakPointer(mask)
+    state["spread"] = WeakPointer(spread)
+    state["halo"] = WeakPointer(halo)
     state["mask_size"] = (w, h)
     update_capture_list()
 
-    widget = make_widget(pc, mask)
+    widget = make_widget(pc, mask, halo)
     if widget is None:
         return False
     state["widget"] = WeakPointer(widget)
@@ -426,8 +400,8 @@ def hud_content() -> UObject | None:
     return None
 
 
-def make_widget(_pc: UObject, mask: UObject) -> UObject | None:
-    """A full-screen layer on the HUD showing the mask (halo copies + fill), plus the icons."""
+def make_widget(_pc: UObject, mask: UObject, halo: UObject) -> UObject | None:
+    """A full-screen layer on the HUD showing the halo and the fill, plus the icons."""
     content = hud_content()
     if content is None:
         return None
@@ -443,20 +417,17 @@ def make_widget(_pc: UObject, mask: UObject) -> UObject | None:
         Maximum=unrealsdk.make_struct("Vector2D", X=1.0, Y=1.0),
     )
 
-    def add_layer(dx: float, dy: float, opacity: float) -> None:
+    def add_layer(texture: UObject, opacity: float) -> None:
         image = unrealsdk.construct_object("Image", tree)
-        image.SetBrushResourceObject(mask)
-        image.SetColorAndOpacity(color(1, 1, 1, opacity))
+        image.SetBrushResourceObject(texture)
+        image.SetColorAndOpacity(color(*GLOW_COLOR, opacity))
         image.SetVisibility(3)
         layer = canvas.AddChildToCanvas(image)
         layer.SetAnchors(full)
-        layer.SetOffsets(unrealsdk.make_struct("Margin", Left=dx, Top=dy, Right=-dx, Bottom=-dy))
+        layer.SetOffsets(unrealsdk.make_struct("Margin", Left=0.0, Top=0.0, Right=0.0, Bottom=0.0))
 
-    for radius, strength in HALO_RINGS:
-        for i in range(HALO_DIRECTIONS):
-            a = 2 * math.pi * i / HALO_DIRECTIONS
-            add_layer(math.cos(a) * radius, math.sin(a) * radius, strength)
-    add_layer(0.0, 0.0, FILL_INTENSITY)
+    add_layer(mask, FILL_OPACITY)
+    add_layer(halo, HALO_OPACITY)
 
     icons = unrealsdk.construct_object("CanvasPanel", tree)
     icon_slot = canvas.AddChildToCanvas(icons)
@@ -481,7 +452,7 @@ def destroy_glow() -> None:
             capture.K2_DestroyComponent(capture)
         except Exception:  # noqa: BLE001
             pass
-    for key in ("widget", "widget_parent", "capture", "target", "mask", "icon_layer"):
+    for key in ("widget", "widget_parent", "capture", "target", "mask", "spread", "halo", "icon_layer"):
         state[key] = None
     for tag in state["tags"].values():
         tag.icon_widget = None
@@ -524,41 +495,64 @@ def follow_camera(pc: UObject, capture: UObject) -> None:
     )
 
 
-def update_mask(pc: UObject) -> None:
-    """Turns the latest capture into the mask the widget shows."""
-    target, mask = weak_get(state["target"]), weak_get(state["mask"])
-    if target is None or mask is None:
+def draw_to(pc: UObject, target: UObject, clear_alpha: float, draws: list[tuple[UObject, float, float, float]]) -> None:
+    """
+    Clears a render target (white, with the given alpha) and draws textures onto it with "alpha
+    holdout" blending, which leaves the colour alone and multiplies the alpha by
+    (1 - the drawn texture's alpha x the strength). Each draw is (texture, x offset, y offset,
+    strength).
+    """
+    krl = unrealsdk.find_class("KismetRenderingLibrary").ClassDefaultObject
+    krl.ClearRenderTarget2D(pc, target, color(1, 1, 1, clear_alpha))
+    result = krl.BeginDrawCanvasToRenderTarget(
+        pc, target, None, unrealsdk.make_struct("Vector2D"), unrealsdk.make_struct("DrawToRenderTargetContext"),
+    )
+    values = result if isinstance(result, tuple) else (result,)
+    canvas = next((v for v in values if isinstance(v, UObject)), None)
+    context = next((v for v in values if isinstance(v, WrappedStruct) and not hasattr(v, "X")), None)
+    if canvas is None or context is None:
+        report("Couldn't draw the glow")
         return
     w, h = state["mask_size"]
-    krl = unrealsdk.find_class("KismetRenderingLibrary").ClassDefaultObject
-    krl.ClearRenderTarget2D(pc, mask, color(*GLOW_COLOR, 1))
-    result = krl.BeginDrawCanvasToRenderTarget(
-        pc, mask, None, unrealsdk.make_struct("Vector2D"), unrealsdk.make_struct("DrawToRenderTargetContext"),
-    )
-    canvas = next((v for v in (result if isinstance(result, tuple) else (result,)) if isinstance(v, UObject)), None)
-    if canvas is None:
-        report("Couldn't draw to the glow mask")
+    size = unrealsdk.make_struct("Vector2D", X=float(w), Y=float(h))
+    zero = unrealsdk.make_struct("Vector2D", X=0.0, Y=0.0)
+    one = unrealsdk.make_struct("Vector2D", X=1.0, Y=1.0)
+    pivot = unrealsdk.make_struct("Vector2D", X=0.5, Y=0.5)
+    for texture, dx, dy, strength in draws:
+        canvas.K2_DrawTexture(
+            texture,
+            unrealsdk.make_struct("Vector2D", X=dx, Y=dy),
+            size,
+            zero,
+            one,
+            color(1, 1, 1, strength),
+            6,  # Alpha holdout
+            0.0,
+            pivot,
+        )
+    krl.EndDrawCanvasToRenderTarget(pc, context)
+
+
+def update_mask(pc: UObject) -> None:
+    """
+    Builds the fill and halo textures from the latest capture, using only alpha holdout (multiply
+    alpha by 1 - x), the one blend that works for this:
+    - mask:   1 x (1 - capture alpha)                    = where the enemies are
+    - spread: product over offsets of (1 - mask shifted)  = 1 - (enemies, spread outwards)
+    - halo:   1 x (1 - spread) x (1 - mask)               = the spread-out part, minus the enemies
+    """
+    target, mask = weak_get(state["target"]), weak_get(state["mask"])
+    spread, halo = weak_get(state.get("spread")), weak_get(state.get("halo"))
+    if target is None or mask is None or spread is None or halo is None:
         return
-    canvas.K2_DrawTexture(
-        target,
-        unrealsdk.make_struct("Vector2D", X=0.0, Y=0.0),
-        unrealsdk.make_struct("Vector2D", X=float(w), Y=float(h)),
-        unrealsdk.make_struct("Vector2D", X=0.0, Y=0.0),
-        unrealsdk.make_struct("Vector2D", X=1.0, Y=1.0),
-        color(1, 1, 1, 1),
-        6,  # Alpha holdout: keep the glow colour, alpha = 1 - capture alpha
-        0.0,
-        unrealsdk.make_struct("Vector2D", X=0.5, Y=0.5),
-    )
-    context = next(
-        (
-            v
-            for v in (result if isinstance(result, tuple) else ())
-            if isinstance(v, WrappedStruct) and not hasattr(v, "X")
-        ),
-        None,
-    )
-    krl.EndDrawCanvasToRenderTarget(pc, context if context is not None else unrealsdk.make_struct("DrawToRenderTargetContext"))
+    draw_to(pc, mask, 1.0, [(target, 0.0, 0.0, 1.0)])
+    offsets = []
+    for radius, strength in HALO_RINGS:
+        for i in range(HALO_DIRECTIONS):
+            a = 2 * math.pi * (i + 0.5 * (radius > HALO_RINGS[0][0])) / HALO_DIRECTIONS
+            offsets.append((mask, math.cos(a) * radius, math.sin(a) * radius, strength))
+    draw_to(pc, spread, 1.0, offsets)
+    draw_to(pc, halo, 1.0, [(spread, 0.0, 0.0, 1.0), (mask, 0.0, 0.0, 1.0)])
 
 
 def faction_icon(pawn: UObject) -> UObject | None:
