@@ -4,8 +4,8 @@ Detection Markers - shows an eye over enemies that are noticing you, filling up 
 Each enemy's target tracker keeps perception data for everything it knows about, including a gain
 value that climbs while it's gaining sight of you. At about 0.5 the enemy has spotted you. The
 marker fills (smoothly) amber while the enemy is noticing you, turns red once it's full, stays up
-for a moment, then goes away. It drains if the enemy loses sight of you before then. Enemies that
-already know about you don't get a marker, until they've lost track of you for a while.
+for a moment, then goes away. It drains if the enemy loses sight of you before then. Once any
+enemy has detected you, nobody gets a meter until no enemy has sensed you for a while.
 
 How it works:
 - The enemy list is refreshed every couple of seconds; each enemy's perception of you is read every
@@ -46,8 +46,7 @@ MARKER_SIZE = 40.0
 MAX_TRACKED = 24
 # How quickly the shown fill catches up with the real one (fraction of the gap closed per second)
 FILL_EASE = 8.0
-# An alerted enemy that hasn't sensed you for this long has lost track of you, and can get a meter
-# again
+# Once you've been detected, no meters until no enemy has sensed you for this long
 FORGET_TIME = 20.0
 ENEMY_REFRESH = 2.0
 CONTROLLER_RESCAN = 15.0
@@ -74,7 +73,7 @@ detected_hold = SliderOption(
     0.5,
     description=(
         "How long (in seconds) the red marker stays up after an enemy has fully detected you. "
-        "Enemies that already know about you don't get a marker."
+        "After that, no enemy gets a marker until they've all lost track of you."
     ),
 )
 
@@ -89,10 +88,8 @@ class Enemy:
         self.last: tuple[float, bool] | None = None
         # The fill being shown, eased toward the enemy's actual detection progress
         self.display = 0.0
-        # Set once the enemy has fully detected you - no more meters until it loses track of you
-        self.alerted = False
+        # When this enemy fully detected you (for the red marker's hold time)
         self.detected_at: float | None = None
-        self.lost_since: float | None = None
 
 
 state: dict[str, Any] = {
@@ -100,6 +97,9 @@ state: dict[str, Any] = {
     "enemies": {},
     "next_refresh": 0.0,
     "eye": None,
+    # Set once any enemy has fully detected you - no meters until they've all lost track of you
+    "alerted": False,
+    "last_sensed": 0.0,
 }
 alive = [0]
 
@@ -340,39 +340,31 @@ def update_enemy(enemy: Enemy, player: UObject, now: float, dt: float) -> None:
         perception = target.TargetData.SenseState.Perception
         gain, visible = perception.GainValue, perception.bVisible
     spotted = visible or gain >= SPOTTED_GAIN
+    if gain >= MIN_GAIN or visible:
+        state["last_sensed"] = now
 
-    if enemy.alerted:
-        # Already knows about you - only the red marker right after detection, then nothing
-        if gain < MIN_GAIN and not visible:
-            if enemy.lost_since is None:
-                enemy.lost_since = now
-            elif now - enemy.lost_since > FORGET_TIME:
-                enemy.alerted = False
-                enemy.detected_at = None
-                enemy.display = 0.0
-        else:
-            enemy.lost_since = None
+    if state["alerted"]:
+        # You've been detected - the enemy that did it keeps its red marker for a moment, and
+        # nobody gets a meter until they've all lost track of you
         if enemy.detected_at is not None and now - enemy.detected_at < detected_hold.value:
             show_marker(enemy, pawn, 1.0, True)
         else:
+            enemy.detected_at = None
+            enemy.display = 0.0
             hide_marker(enemy)
         return
 
     if spotted and enemy.display < MIN_GAIN:
-        # Already aware of you without ever noticing you first (e.g. told by a squadmate)
-        enemy.alerted = True
-        enemy.detected_at = None
+        # Aware of you without having noticed you first (e.g. told by a squadmate)
+        raise_alert(now, None)
         hide_marker(enemy)
         return
 
     goal = 1.0 if spotted else min(gain / SPOTTED_GAIN, 1.0)
     enemy.display += (goal - enemy.display) * min(1.0, dt * FILL_EASE)
     if spotted and enemy.display > 0.985:
-        # Fully detected: red, held for a moment
-        enemy.display = 1.0
-        enemy.alerted = True
-        enemy.detected_at = now
-        enemy.lost_since = None
+        # Fully detected: red, held for a moment, then gone
+        raise_alert(now, enemy)
         show_marker(enemy, pawn, 1.0, True)
         return
 
@@ -381,6 +373,29 @@ def update_enemy(enemy: Enemy, player: UObject, now: float, dt: float) -> None:
         hide_marker(enemy)
         return
     show_marker(enemy, pawn, enemy.display, False)
+
+
+def raise_alert(now: float, detector: Enemy | None) -> None:
+    """You've been detected. Every other meter goes away."""
+    state["alerted"] = True
+    state["last_sensed"] = now
+    for other in state["enemies"].values():
+        if other is detector:
+            other.display = 1.0
+            other.detected_at = now
+        else:
+            other.display = 0.0
+            other.detected_at = None
+            hide_marker(other)
+
+
+def check_alert(now: float) -> None:
+    """The alert ends once no enemy has sensed you for a while."""
+    if state["alerted"] and now - state["last_sensed"] > FORGET_TIME:
+        state["alerted"] = False
+        for enemy in state["enemies"].values():
+            enemy.display = 0.0
+            enemy.detected_at = None
 
 
 def show_marker(enemy: Enemy, pawn: UObject, fill: float, detected: bool) -> None:
@@ -401,11 +416,13 @@ def update(dt: float) -> None:
                 destroy_marker(enemy)
             state["enemies"] = {}
             state["controllers"] = []
+        state["alerted"] = False
         return
     now = time.monotonic()
     if now >= state["next_refresh"]:
         state["next_refresh"] = now + ENEMY_REFRESH
         refresh_enemies(player)
+    check_alert(now)
     for enemy in list(state["enemies"].values()):
         try:
             update_enemy(enemy, player, now, dt)
@@ -449,6 +466,7 @@ def on_disable() -> None:
     state["enemies"] = {}
     state["player"] = None
     state["controllers"] = []
+    state["alerted"] = False
 
 
 mod = build_mod(on_enable=on_enable, on_disable=on_disable)
