@@ -290,10 +290,10 @@ def try_tag() -> None:
 
 # The attachments button switches the binoculars' laser rangefinder, which runs this
 @hook(LASER_EVENT, Type.POST)
-def on_laser(obj: UObject, _args: WrappedStruct, _ret: Any, _func: BoundFunction) -> None:
-    pc = find_controller()
-    if pc is not None and obj.Owner == pc.Pawn:
-        try_tag()
+def on_laser(_obj: UObject, _args: WrappedStruct, _ret: Any, _func: BoundFunction) -> None:
+    # (Only the player uses binoculars - and the binoculars' owner isn't the player's pawn, so
+    # there's nothing useful to check here)
+    try_tag()
 
 
 def live_tags(now: float) -> list[Tag]:
