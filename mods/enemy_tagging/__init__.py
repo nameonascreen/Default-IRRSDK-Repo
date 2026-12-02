@@ -119,6 +119,8 @@ state: dict[str, Any] = {
 }
 alive = [0]
 reported: set[str] = set()
+# Counters, for diagnosing
+stats = {"ticks": 0, "captures": 0, "draws": 0}
 
 
 # region Helpers
@@ -584,6 +586,7 @@ def draw_to(pc: UObject, target: UObject, clear_alpha: float, draws: list[tuple[
             pivot,
         )
     krl.EndDrawCanvasToRenderTarget(pc, context)
+    stats["draws"] += 1
 
 
 def update_mask(pc: UObject) -> None:
@@ -674,10 +677,12 @@ def tick(generation: int) -> None:
     if generation != alive[0]:
         return
     try:
+        stats["ticks"] += 1
         update()
     except Exception:  # noqa: BLE001
         report("Update failed")
-    run_on_game_thread(lambda: tick(generation))
+    finally:
+        run_on_game_thread(lambda: tick(generation))
 
 
 def update() -> None:
@@ -702,6 +707,7 @@ def update() -> None:
     # in the frame - otherwise the glow trails a frame or two behind
     follow_camera(pc, capture)
     capture.CaptureScene()
+    stats["captures"] += 1
     update_mask(pc)
     weak_get(state["widget"]).SetVisibility(3)
     for tag in tags:
