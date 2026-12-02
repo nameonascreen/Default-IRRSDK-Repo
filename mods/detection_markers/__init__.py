@@ -26,7 +26,7 @@ from typing import Any
 
 import unrealsdk
 from keybinds.keybinds import run_on_game_thread
-from mods_base import BoolOption, SliderOption, build_mod, hook
+from mods_base import BoolOption, build_mod, hook
 from unrealsdk import logging
 from unrealsdk.hooks import Type
 from unrealsdk.unreal import BoundFunction, UObject, WeakPointer, WrappedStruct
@@ -50,7 +50,8 @@ MIN_GAIN = 0.01
 # How high above the enemy's capsule centre the marker sits
 MARKER_HEIGHT = 115.0
 MARKER_SIZE = 40.0
-MAX_TRACKED = 24
+# How long (in seconds) the red marker stays up after an enemy has fully detected you
+DETECTED_HOLD = 1.5
 # How quickly the shown fill catches up with the real one (fraction of the gap closed per second)
 FILL_EASE = 8.0
 # How often enemies' behaviour is read for the status
@@ -69,28 +70,6 @@ NOTICING_COLOR = (1.0, 0.72, 0.15, 1.0)
 SPOTTED_COLOR = (0.95, 0.15, 0.1, 1.0)
 
 ICON_DIR = Path(tempfile.gettempdir()) / "IRRSDK" / "detection_markers"
-
-max_distance = SliderOption(
-    "Max Distance",
-    150,
-    25,
-    400,
-    25,
-    is_integer=True,
-    description="Enemies further away than this (in metres) don't get a marker.",
-)
-detected_hold = SliderOption(
-    "Detected Display Time",
-    1.5,
-    0,
-    5,
-    0.5,
-    description=(
-        "How long (in seconds) the red marker stays up after an enemy has fully detected you. "
-        "After that, no enemy gets a marker until they've all lost track of you."
-    ),
-)
-
 
 show_status = BoolOption(
     "Show Status Text",
@@ -574,7 +553,6 @@ def refresh_enemies(player: UObject) -> None:
         ]
         state["controllers"] = [WeakPointer(c) for c in controllers]
     found: list[tuple[float, UObject, UObject, dict[str, UObject | None]]] = []
-    limit = max_distance.value * 1.5
     for ctrl in controllers:
         pawn = ctrl.Pawn
         if pawn is None:
@@ -582,8 +560,6 @@ def refresh_enemies(player: UObject) -> None:
         try:
             d = distance_m(pawn, player)
         except Exception:  # noqa: BLE001
-            continue
-        if d > limit:
             continue
         trackers = list(pawn.K2_GetComponentsByClass(tracker_cls))
         if not trackers:
@@ -597,11 +573,11 @@ def refresh_enemies(player: UObject) -> None:
     found.sort(key=lambda t: t[0])
     if len(found) != state.get("last_count"):
         state["last_count"] = len(found)
-        logging.misc(f"{LOG} Tracking {len(found)} enemies within {limit:.0f} m")
+        logging.misc(f"{LOG} Tracking {len(found)} enemies")
 
     enemies: dict[str, Enemy] = state["enemies"]
     keep = set()
-    for _, pawn, tracker, extra in found[:MAX_TRACKED]:
+    for _, pawn, tracker, extra in found:
         key = pawn._path_name()
         keep.add(key)
         if key not in enemies:
@@ -630,7 +606,7 @@ def update_enemy(enemy: Enemy, player: UObject, now: float, dt: float) -> None:
     if state["status"] != "hidden" or state["alerted"]:
         # Enemies are fighting or hunting you - the enemy that just detected you keeps its red
         # marker for a moment, and nobody gets a meter
-        if enemy.detected_at is not None and now - enemy.detected_at < detected_hold.value:
+        if enemy.detected_at is not None and now - enemy.detected_at < DETECTED_HOLD:
             show_marker(enemy, pawn, 1.0, True)
         elif (
             enemy.detected_at is None
@@ -881,10 +857,6 @@ def same(a: UObject | None, b: UObject | None) -> bool:
 
 
 def show_marker(enemy: Enemy, pawn: UObject, fill: float, detected: bool) -> None:
-    player = find_player()
-    if player is None or distance_m(pawn, player) > max_distance.value:
-        hide_marker(enemy)
-        return
     if weak_get(enemy.comp) is None and not make_marker(enemy, pawn):
         return
     set_marker(enemy, fill, detected)
