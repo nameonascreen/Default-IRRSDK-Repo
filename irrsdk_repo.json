@@ -6,12 +6,12 @@
     {
       "id": "detection_markers",
       "name": "Detection Markers",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "author": "IRRSDK",
       "description": "Shows an eye over enemies that are noticing you, filling as they spot you.",
       "download": "dist/detection_markers.sdkmod",
-      "sha256": "df02c5851b97d5515c0507532294bde9652825b24d2b8ed78f50dbb0fb04dc41",
-      "size": 7697
+      "sha256": "52095527551bc7fb8624277129ab30296a4dc022cbb151f538586623d077e53b",
+      "size": 7891
     },
     {
       "id": "enhanced_actions",

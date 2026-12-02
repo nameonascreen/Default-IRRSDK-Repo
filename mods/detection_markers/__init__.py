@@ -185,6 +185,12 @@ def make_marker(enemy: Enemy, pawn: UObject) -> bool:
         comp.K2_DestroyComponent(comp)
         return False
     comp.SetWidget(widget)
+    try:
+        if pc is not None and pc.Player is not None:
+            comp.SetOwnerPlayer(pc.Player)
+    except Exception:  # noqa: BLE001
+        pass
+    reveal(widget)
 
     eye = eye_texture(widget)
     if eye is not None and widget.Icon is not None:
@@ -198,6 +204,18 @@ def make_marker(enemy: Enemy, pawn: UObject) -> bool:
     return True
 
 
+def reveal(widget: UObject) -> None:
+    """
+    The marker starts out collapsed and see-through - the interaction system fades it in with an
+    animation. Show it directly instead.
+    """
+    if widget.GetVisibility() != 4:
+        widget.SetVisibility(4)  # SelfHitTestInvisible
+    content = getattr(widget, "ContentBox", None)
+    if content is not None and content.GetRenderOpacity() < 1.0:
+        content.SetRenderOpacity(1.0)
+
+
 def set_marker(enemy: Enemy, fill: float, spotted: bool) -> None:
     widget = weak_get(enemy.widget)
     comp = weak_get(enemy.comp)
@@ -207,6 +225,7 @@ def set_marker(enemy: Enemy, fill: float, spotted: bool) -> None:
     if not enemy.shown:
         comp.SetVisibility(True, False)
         enemy.shown = True
+    reveal(widget)
     if enemy.last == key:
         return
     enemy.last = key
