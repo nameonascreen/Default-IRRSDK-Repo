@@ -968,8 +968,11 @@ def project(
     camera: tuple[tuple[float, float, float], tuple[float, float, float], float],
     width: float,
     height: float,
-) -> tuple[float, float] | None:
-    """Where a world point lands on screen (pixels) for a camera, or None if it's behind it."""
+) -> tuple[float, float, float] | None:
+    """
+    Where a world point lands on screen (pixels) for a camera, and how big things at its distance
+    look (pixels per cm), or None if it's behind the camera.
+    """
     (cx, cy, cz), (pitch, yaw, roll), fov = camera
     sp, cp = math.sin(math.radians(pitch)), math.cos(math.radians(pitch))
     sy, cy_ = math.sin(math.radians(yaw)), math.cos(math.radians(yaw))
@@ -984,7 +987,7 @@ def project(
     y = d[0] * right[0] + d[1] * right[1] + d[2] * right[2]
     z = d[0] * up[0] + d[1] * up[1] + d[2] * up[2]
     scale = (width / 2) / math.tan(math.radians(fov) / 2)
-    return width / 2 + y / x * scale, height / 2 - z / x * scale
+    return width / 2 + y / x * scale, height / 2 - z / x * scale, scale / x
 
 
 def compensate_lag(pc: UObject, tags: list[Tag]) -> None:
@@ -992,7 +995,10 @@ def compensate_lag(pc: UObject, tags: list[Tag]) -> None:
     last_cam = state.get("last_cam")
     state["last_cam"] = now_cam
     images = [w() for w in state.get("glow_images", [])]
+    # The last view is scaled (things grow as you get closer or zoom in) and slid so the enemy
+    # lands where it is now: shown = grow x old + shift
     shift = (0.0, 0.0)
+    grow = 1.0
     if last_cam is not None:
         lib = unrealsdk.find_class("WidgetLayoutLibrary").ClassDefaultObject
         size = lib.GetViewportSize(pc)
@@ -1000,7 +1006,7 @@ def compensate_lag(pc: UObject, tags: list[Tag]) -> None:
         scale = lib.GetViewportScale(pc)
         if size is not None and size.X > 0 and scale:
             # Measured at the tagged enemy nearest the middle of the screen
-            best: tuple[float, tuple[float, float]] | None = None
+            best: tuple[float, tuple[float, float], float] | None = None
             for tag in tags:
                 pawn = weak_get(tag.pawn)
                 if pawn is None:
@@ -1015,18 +1021,32 @@ def compensate_lag(pc: UObject, tags: list[Tag]) -> None:
                     continue
                 off_middle = abs(now_pos[0] - size.X / 2) + abs(now_pos[1] - size.Y / 2)
                 if best is None or off_middle < best[0]:
-                    best = (off_middle, ((now_pos[0] - last_pos[0]) / scale, (now_pos[1] - last_pos[1]) / scale))
+                    g = now_pos[2] / last_pos[2] if last_pos[2] > 0 else 1.0
+                    best = (
+                        off_middle,
+                        ((now_pos[0] - g * last_pos[0]) / scale, (now_pos[1] - g * last_pos[1]) / scale),
+                        g,
+                    )
             if best is not None:
                 shift = best[1]
+                grow = best[2]
     for tag in tags:
         pawn = weak_get(tag.pawn)
         if pawn is not None:
             loc = pawn.K2_GetActorLocation()
             tag.last_point = (loc.X, loc.Y, loc.Z)
-    translation = unrealsdk.make_struct("Vector2D", X=shift[0], Y=shift[1])
+    transform = unrealsdk.make_struct(
+        "WidgetTransform",
+        Translation=unrealsdk.make_struct("Vector2D", X=shift[0], Y=shift[1]),
+        Scale=unrealsdk.make_struct("Vector2D", X=grow, Y=grow),
+        Shear=unrealsdk.make_struct("Vector2D", X=0.0, Y=0.0),
+        Angle=0.0,
+    )
+    corner = unrealsdk.make_struct("Vector2D", X=0.0, Y=0.0)
     for image in images:
         if image is not None:
-            image.SetRenderTranslation(translation)
+            image.SetRenderTransformPivot(corner)  # (Scaled from the top-left, as the sums assume)
+            image.SetRenderTransform(transform)
 
 
 def follow_camera(pc: UObject, capture: UObject) -> None:
